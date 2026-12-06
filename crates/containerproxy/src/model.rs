@@ -1,0 +1,169 @@
+use serde::{Deserialize, Serialize};
+use std::time::Duration;
+
+/// The state of one app instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyStatus {
+    New,
+    Up,
+    Stopping,
+    Pausing,
+    Paused,
+    Resuming,
+    Stopped,
+}
+
+impl ProxyStatus {
+    /// Whether traffic may be routed to an instance in this state.
+    pub fn is_routable(self) -> bool {
+        matches!(self, Self::Up)
+    }
+
+    /// Whether an instance in this state still holds resources.
+    pub fn is_alive(self) -> bool {
+        !matches!(self, Self::Stopped)
+    }
+}
+
+/// Where a runtime value goes when a container starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RuntimeValueKind {
+    Env,
+    Label,
+    Annotation,
+}
+
+/// One key of metadata attached to an instance or a container. The kind says
+/// where the value is exported when the container starts, which is how state
+/// survives a restart of the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RuntimeValue {
+    pub key: String,
+    pub value: String,
+    pub kind: RuntimeValueKind,
+}
+
+/// One container of an app instance. A definition may start several together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Container {
+    pub id: String,
+    pub name: String,
+    /// Where the container answers, once it is known.
+    #[serde(default)]
+    pub target_uri: Option<String>,
+    #[serde(default)]
+    pub runtime_values: Vec<RuntimeValue>,
+}
+
+/// One running app instance belonging to one user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proxy {
+    pub id: String,
+    pub spec_id: String,
+    pub user_id: String,
+    /// The name the user gave this instance; several instances of one app are
+    /// told apart by it.
+    pub instance: String,
+    pub status: ProxyStatus,
+    #[serde(default)]
+    pub containers: Vec<Container>,
+}
+
+/// One entry of the static app list: what to start, and the limits that apply
+/// to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxySpec {
+    pub id: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+    pub container_image: String,
+    /// Instances one user may have of this app at once. A `None` means the
+    /// server's default applies.
+    #[serde(default)]
+    pub max_instances: Option<u32>,
+    /// How long an instance may go without a heartbeat before it is released.
+    /// A `None` means the server's default applies.
+    #[serde(default)]
+    pub heartbeat_timeout: Option<Duration>,
+    /// How long an instance may live, however busy it is. A `None` is
+    /// unlimited.
+    #[serde(default)]
+    pub max_lifetime: Option<Duration>,
+}
+
+/// One user slot inside a container that was started ahead of time and is not
+/// owned by a user.
+///
+/// Upstream calls this a "seat". This crate says "slot" because `openseat`,
+/// the other app-hosting server of the same organisation, uses "seat" for an
+/// unrelated concept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slot {
+    pub id: String,
+    /// The user holding the slot, once one does.
+    #[serde(default)]
+    pub user_id: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_an_up_instance_is_routable() {
+        for status in [
+            ProxyStatus::New,
+            ProxyStatus::Stopping,
+            ProxyStatus::Pausing,
+            ProxyStatus::Paused,
+            ProxyStatus::Resuming,
+            ProxyStatus::Stopped,
+        ] {
+            assert!(!status.is_routable(), "{status:?} must not be routable");
+        }
+        assert!(ProxyStatus::Up.is_routable());
+    }
+
+    #[test]
+    fn a_stopped_instance_holds_nothing() {
+        assert!(!ProxyStatus::Stopped.is_alive());
+        assert!(ProxyStatus::Paused.is_alive());
+    }
+
+    #[test]
+    fn a_proxy_survives_a_round_trip_through_json() {
+        let proxy = Proxy {
+            id: "p1".into(),
+            spec_id: "shiny-demo".into(),
+            user_id: "alice".into(),
+            instance: "default".into(),
+            status: ProxyStatus::Up,
+            containers: vec![Container {
+                id: "c1".into(),
+                name: "shiny-demo".into(),
+                target_uri: Some("http://127.0.0.1:3838".into()),
+                runtime_values: vec![RuntimeValue {
+                    key: "SHINYPROXY_PROXY_ID".into(),
+                    value: "p1".into(),
+                    kind: RuntimeValueKind::Env,
+                }],
+            }],
+        };
+        let json = serde_json::to_string(&proxy).expect("serialise");
+        let back: Proxy = serde_json::from_str(&json).expect("deserialise");
+        assert_eq!(proxy, back);
+    }
+
+    #[test]
+    fn a_spec_leaves_its_limits_unset_when_they_are_absent() {
+        let spec: ProxySpec = serde_json::from_str(
+            r#"{"id":"shiny-demo","container_image":"openanalytics/shiny-proxy-demo"}"#,
+        )
+        .expect("deserialise");
+        assert_eq!(spec.max_instances, None);
+        assert_eq!(spec.heartbeat_timeout, None);
+        assert_eq!(spec.max_lifetime, None);
+    }
+}
