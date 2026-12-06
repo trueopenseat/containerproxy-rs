@@ -5,8 +5,9 @@
 //! endorsed by, or derived from OpenAnalytics' ContainerProxy; no code of that
 //! project is included. See the NOTICE file.
 //!
-//! Status: stages E0 to E2 of `STAGES.md`. The lifecycle and the reverse proxy
-//! work; the container backends are separate crates.
+//! Status: stages E0 to E4 of `STAGES.md`. The lifecycle, the reverse proxy and
+//! containers shared between users work; the container backends are separate
+//! crates.
 
 pub mod audit;
 pub mod backend;

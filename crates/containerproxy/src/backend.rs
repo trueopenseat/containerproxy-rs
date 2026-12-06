@@ -18,11 +18,49 @@ pub struct BackendCapabilities {
 pub struct StartRequest<'a> {
     pub spec: &'a ProxySpec,
     pub proxy_id: &'a str,
-    pub user_id: &'a str,
+    /// Who the container belongs to. `None` for a container started ahead of
+    /// time: it serves several users, so it has no owner.
+    pub user_id: Option<&'a str>,
+    /// The name the user gave the instance. Empty for a shared container.
     pub instance: &'a str,
+    /// How many users the container serves. One for a container per user; more
+    /// for a shared container, which then reports one address per slot.
+    pub slots: u32,
 }
 
-impl StartRequest<'_> {
+impl<'a> StartRequest<'a> {
+    /// A container that belongs to one user.
+    pub fn private(
+        spec: &'a ProxySpec,
+        proxy_id: &'a str,
+        user_id: &'a str,
+        instance: &'a str,
+    ) -> Self {
+        Self {
+            spec,
+            proxy_id,
+            user_id: Some(user_id),
+            instance,
+            slots: 1,
+        }
+    }
+
+    /// A container that serves `slots` users and belongs to nobody yet.
+    pub fn shared(spec: &'a ProxySpec, proxy_id: &'a str, slots: u32) -> Self {
+        Self {
+            spec,
+            proxy_id,
+            user_id: None,
+            instance: "",
+            slots: slots.max(1),
+        }
+    }
+
+    /// Whether the container serves several users.
+    pub fn is_shared(&self) -> bool {
+        self.slots > 1
+    }
+
     /// The metadata every container of the instance carries: who it belongs
     /// to and what it is, as environment variables for the application and as
     /// labels for the runtime.
@@ -33,34 +71,36 @@ impl StartRequest<'_> {
     /// owner of that name. The labels use the `containerproxy.` prefix, which
     /// is this project's own.
     pub fn runtime_values(&self) -> Vec<RuntimeValue> {
-        let environment = [
+        let mut values = Vec::new();
+        let slots = self.slots.to_string();
+        let mut env = vec![
             ("SHINYPROXY_PROXY_ID", self.proxy_id),
-            ("SHINYPROXY_USERNAME", self.user_id),
             ("SHINYPROXY_APP_NAME", self.spec.id.as_str()),
-            ("SHINYPROXY_INSTANCE_NAME", self.instance),
         ];
-        let mut values: Vec<RuntimeValue> = environment
-            .iter()
-            .map(|(key, value)| RuntimeValue {
-                key: (*key).to_string(),
-                value: (*value).to_string(),
-                kind: RuntimeValueKind::Env,
-            })
-            .collect();
-        values.extend(
-            [
-                ("containerproxy.proxy-id", self.proxy_id),
-                ("containerproxy.user-id", self.user_id),
-                ("containerproxy.spec-id", self.spec.id.as_str()),
-                ("containerproxy.instance", self.instance),
-            ]
-            .iter()
-            .map(|(key, value)| RuntimeValue {
-                key: (*key).to_string(),
-                value: (*value).to_string(),
-                kind: RuntimeValueKind::Label,
-            }),
-        );
+        let mut labels = vec![
+            ("containerproxy.proxy-id", self.proxy_id),
+            ("containerproxy.spec-id", self.spec.id.as_str()),
+        ];
+        if let Some(user_id) = self.user_id {
+            env.push(("SHINYPROXY_USERNAME", user_id));
+            env.push(("SHINYPROXY_INSTANCE_NAME", self.instance));
+            labels.push(("containerproxy.user-id", user_id));
+            labels.push(("containerproxy.instance", self.instance));
+        }
+        if self.is_shared() {
+            env.push(("CONTAINERPROXY_SLOTS", slots.as_str()));
+            labels.push(("containerproxy.slots", slots.as_str()));
+        }
+        values.extend(env.iter().map(|(key, value)| RuntimeValue {
+            key: (*key).to_string(),
+            value: (*value).to_string(),
+            kind: RuntimeValueKind::Env,
+        }));
+        values.extend(labels.iter().map(|(key, value)| RuntimeValue {
+            key: (*key).to_string(),
+            value: (*value).to_string(),
+            kind: RuntimeValueKind::Label,
+        }));
         values
     }
 }
@@ -78,6 +118,9 @@ pub trait ContainerBackend: Send + Sync {
 
     /// Start the containers of the request, and report them with their target
     /// addresses once those are known.
+    ///
+    /// A shared request must be answered with one entry per slot, in slot
+    /// order, so that the engine knows where each user is served.
     fn start<'a>(&'a self, request: StartRequest<'a>) -> BoxFuture<'a, Result<Vec<Container>>>;
 
     /// Stop every container of the instance.
@@ -105,32 +148,33 @@ pub trait ContainerBackend: Send + Sync {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_start_request_carries_who_the_instance_belongs_to() {
-        let spec = ProxySpec {
+    fn spec() -> ProxySpec {
+        ProxySpec {
             id: "demo".to_string(),
             container_image: "image".to_string(),
             ..ProxySpec::default()
-        };
-        let values = StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "second",
         }
-        .runtime_values();
+    }
 
-        let environment: Vec<(&str, &str)> = values
+    fn environment(values: &[RuntimeValue]) -> Vec<(&str, &str)> {
+        values
             .iter()
             .filter(|value| value.kind == RuntimeValueKind::Env)
             .map(|value| (value.key.as_str(), value.value.as_str()))
-            .collect();
+            .collect()
+    }
+
+    #[test]
+    fn a_start_request_carries_who_the_instance_belongs_to() {
+        let spec = spec();
+        let values = StartRequest::private(&spec, "p1", "alice", "second").runtime_values();
+
         assert_eq!(
-            environment,
+            environment(&values),
             vec![
                 ("SHINYPROXY_PROXY_ID", "p1"),
-                ("SHINYPROXY_USERNAME", "alice"),
                 ("SHINYPROXY_APP_NAME", "demo"),
+                ("SHINYPROXY_USERNAME", "alice"),
                 ("SHINYPROXY_INSTANCE_NAME", "second"),
             ]
         );
@@ -141,5 +185,36 @@ mod tests {
                     && value.key == "containerproxy.user-id"
                     && value.value == "alice")
         );
+    }
+
+    #[test]
+    fn a_shared_request_has_no_owner_and_says_how_many_it_serves() {
+        let spec = spec();
+        let request = StartRequest::shared(&spec, "s1", 4);
+        assert!(request.is_shared());
+
+        let values = request.runtime_values();
+        assert_eq!(
+            environment(&values),
+            vec![
+                ("SHINYPROXY_PROXY_ID", "s1"),
+                ("SHINYPROXY_APP_NAME", "demo"),
+                ("CONTAINERPROXY_SLOTS", "4"),
+            ]
+        );
+        assert!(
+            !values.iter().any(
+                |value| value.key.contains("USERNAME") || value.key == "containerproxy.user-id"
+            ),
+            "a container without an owner carries nobody's name: {values:?}"
+        );
+    }
+
+    #[test]
+    fn a_private_request_is_not_shared() {
+        let spec = spec();
+        let request = StartRequest::private(&spec, "p1", "alice", "default");
+        assert!(!request.is_shared());
+        assert_eq!(request.slots, 1);
     }
 }

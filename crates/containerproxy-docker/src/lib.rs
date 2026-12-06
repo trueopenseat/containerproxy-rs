@@ -71,19 +71,51 @@ impl DockerBackend {
     }
 }
 
-fn create_request(request: &StartRequest<'_>, config: &DockerConfig) -> Result<CreateRequest> {
+/// The container ports of a request, one per slot.
+fn slot_ports(request: &StartRequest<'_>) -> Result<Vec<u16>> {
     let spec = request.spec;
-    let container_port = spec.container_port.ok_or_else(|| {
+    let first = spec.container_port.ok_or_else(|| {
         Error::InvalidSpec(format!(
             "{}: the docker backend needs container-port",
             spec.id
         ))
     })?;
-    let key = format!("{container_port}/tcp");
+    let slots = request.slots.max(1);
+    let last = u32::from(first) + slots - 1;
+    if last > u32::from(u16::MAX) {
+        return Err(Error::InvalidSpec(format!(
+            "{}: {slots} slots do not fit above port {first}",
+            spec.id
+        )));
+    }
+    if slots > 1 && spec.host_port.is_some() {
+        return Err(Error::InvalidSpec(format!(
+            "{}: a container with several slots cannot name a host port",
+            spec.id
+        )));
+    }
+    Ok((first..=last as u16).collect())
+}
+
+fn create_request(request: &StartRequest<'_>, config: &DockerConfig) -> Result<CreateRequest> {
+    let spec = request.spec;
     let host_port = spec
         .host_port
         .map(|port| port.to_string())
         .unwrap_or_default();
+    let mut exposed_ports = BTreeMap::new();
+    let mut port_bindings = BTreeMap::new();
+    for port in slot_ports(request)? {
+        let key = format!("{port}/tcp");
+        exposed_ports.insert(key.clone(), serde_json::json!({}));
+        port_bindings.insert(
+            key,
+            vec![PortBinding {
+                host_ip: "0.0.0.0".to_string(),
+                host_port: host_port.clone(),
+            }],
+        );
+    }
 
     let runtime_values = request.runtime_values();
     let mut env: Vec<String> = spec
@@ -109,15 +141,9 @@ fn create_request(request: &StartRequest<'_>, config: &DockerConfig) -> Result<C
         image: spec.container_image.clone(),
         env,
         labels,
-        exposed_ports: BTreeMap::from([(key.clone(), serde_json::json!({}))]),
+        exposed_ports,
         host_config: HostConfig {
-            port_bindings: BTreeMap::from([(
-                key,
-                vec![PortBinding {
-                    host_ip: "0.0.0.0".to_string(),
-                    host_port,
-                }],
-            )]),
+            port_bindings,
             binds: spec.volumes.clone(),
             network_mode: spec.network.clone().or_else(|| config.network.clone()),
         },
@@ -137,7 +163,7 @@ impl ContainerBackend for DockerBackend {
     fn start<'a>(&'a self, request: StartRequest<'a>) -> BoxFuture<'a, Result<Vec<Container>>> {
         Box::pin(async move {
             let body = create_request(&request, &self.config)?;
-            let container_port = request.spec.container_port.unwrap_or_default();
+            let ports = slot_ports(&request)?;
             let id = self.client.create(request.proxy_id, &body).await?;
             self.client.start(&id).await?;
 
@@ -145,26 +171,33 @@ impl ContainerBackend for DockerBackend {
                 self.client.inspect(&id).await?.ok_or_else(|| {
                     Error::Backend("the container vanished after it started".into())
                 })?;
-            let key = format!("{container_port}/tcp");
-            let published = inspect
-                .network_settings
-                .ports
-                .get(&key)
-                .and_then(|maps| maps.as_ref())
-                .and_then(|maps| maps.first())
-                .map(|map| map.host_port.clone())
-                .ok_or_else(|| {
-                    Error::Backend(format!("the daemon published no host port for {key}"))
-                })?;
+            let runtime_values = request.runtime_values();
+
+            // One address per slot, in slot order.
+            let mut containers = Vec::new();
+            for (index, port) in ports.iter().enumerate() {
+                let key = format!("{port}/tcp");
+                let published = inspect
+                    .network_settings
+                    .ports
+                    .get(&key)
+                    .and_then(|maps| maps.as_ref())
+                    .and_then(|maps| maps.first())
+                    .map(|map| map.host_port.clone())
+                    .ok_or_else(|| {
+                        Error::Backend(format!("the daemon published no host port for {key}"))
+                    })?;
+                containers.push(Container {
+                    id: id.clone(),
+                    name: format!("{}-{index}", request.proxy_id),
+                    target_uri: Some(format!("http://{}:{published}", self.config.published_host)),
+                    runtime_values: runtime_values.clone(),
+                });
+            }
 
             self.lock()
                 .insert(request.proxy_id.to_string(), vec![id.clone()]);
-            Ok(vec![Container {
-                id,
-                name: request.proxy_id.to_string(),
-                target_uri: Some(format!("http://{}:{published}", self.config.published_host)),
-                runtime_values: request.runtime_values(),
-            }])
+            Ok(containers)
         })
     }
 

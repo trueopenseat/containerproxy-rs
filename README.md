@@ -18,6 +18,13 @@ of it, and reaches it by the service name. Both talk to the API themselves, so
 every request they make is checked against a fake API server in the tests; no
 container runtime runs in CI, so neither is verified against a real one.
 
+Stage E4 is done. A definition with `slots` shares one container between that
+many users: the container is started without an owner, a user who asks for the
+app is given a free slot, and the slot stays theirs until their instance is
+released. `pre-initialise` keeps containers started ahead of time, so the next
+user does not wait for one. A shared container cannot be paused, because
+freezing it would freeze everybody in it.
+
 ## Layout
 
 ```text
@@ -28,7 +35,7 @@ crates/containerproxy
   src/heartbeat.rs   when an unused instance is released, and who was heard from
   src/readiness.rs   how long a starting container is given to answer
   src/registry.rs    the instances that exist right now
-  src/engine.rs      start, stop, pause, release, maximum lifetime, maintenance
+  src/engine.rs      start, stop, pause, release, maximum lifetime, slots, maintenance
   src/proxy.rs       forwarding: HTTP, and WebSocket with ping injection
   src/events.rs      what happened, and the counters
   src/audit.rs       the audit log

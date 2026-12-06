@@ -4,10 +4,11 @@ use crate::dispatcher::ProxyDispatcher;
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, NoEvents};
 use crate::heartbeat::{HeartbeatConfig, Heartbeats, ReleaseStrategy};
-use crate::model::{Container, Proxy, ProxySpec, ProxyStatus};
+use crate::model::{Container, Proxy, ProxySpec, ProxyStatus, SharedContainer, SharedRef, Slot};
 use crate::proxy::{HttpClient, ProxyContext, http_client};
 use crate::readiness::{ProbeClient, Readiness, probe_client, wait_ready};
-use crate::registry::{Record, Registry};
+use crate::registry::{Record, Registry, SharedRecord};
+use futures_util::future::try_join_all;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -57,6 +58,49 @@ struct Inner {
     probe: ProbeClient,
     http: HttpClient,
     ids: AtomicU64,
+    failures: Failures,
+}
+
+/// Why an instance that is no longer there did not come up. Kept for a short
+/// while, so that a caller waiting for it is told what went wrong instead of
+/// only that it is gone.
+#[derive(Debug, Default)]
+struct Failures {
+    reasons: std::sync::Mutex<FailureLog>,
+}
+
+#[derive(Debug, Default)]
+struct FailureLog {
+    reasons: std::collections::HashMap<String, String>,
+    order: std::collections::VecDeque<String>,
+}
+
+impl Failures {
+    const KEEP: usize = 256;
+
+    fn remember(&self, id: &str, reason: String) {
+        let mut log = self
+            .reasons
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if log.reasons.insert(id.to_string(), reason).is_none() {
+            log.order.push_back(id.to_string());
+        }
+        while log.order.len() > Self::KEEP {
+            if let Some(oldest) = log.order.pop_front() {
+                log.reasons.remove(&oldest);
+            }
+        }
+    }
+
+    fn take(&self, id: &str) -> Option<String> {
+        let mut log = self
+            .reasons
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        log.order.retain(|known| known != id);
+        log.reasons.remove(id)
+    }
 }
 
 impl Engine {
@@ -77,6 +121,7 @@ impl Engine {
                 probe: probe_client(),
                 http: http_client(),
                 ids: AtomicU64::new(0),
+                failures: Failures::default(),
             }),
         }
     }
@@ -121,12 +166,19 @@ impl Engine {
     /// Ask for an instance and return at once with its id. The instance
     /// becomes `Up` when its container answers; a caller that needs to wait
     /// uses `wait_for_status`.
+    ///
+    /// A definition that shares a container between users hands out a slot in
+    /// a shared container instead of starting one.
     pub fn request_start(&self, spec: &ProxySpec, user_id: &str, instance: &str) -> Result<String> {
         let running_for_user = self.inner.registry.count_for(&spec.id, user_id);
         let running_total = self.inner.registry.count_total();
         self.inner
             .dispatcher
             .admits(spec, running_for_user, running_total)?;
+        if spec.slots.unwrap_or(1) > 1 {
+            return self.request_slot(spec, user_id, instance);
+        }
+
         let id = self.next_id();
         let proxy = Proxy {
             id: id.clone(),
@@ -135,6 +187,7 @@ impl Engine {
             instance: instance.to_string(),
             status: ProxyStatus::New,
             containers: Vec::new(),
+            shared: None,
         };
         self.inner.registry.insert(Record {
             proxy,
@@ -165,6 +218,130 @@ impl Engine {
             .await
     }
 
+    /// Hand out a slot in a shared container, starting one when every
+    /// container of this app is full.
+    fn request_slot(&self, spec: &ProxySpec, user_id: &str, instance: &str) -> Result<String> {
+        let slots = spec.slots.unwrap_or(1);
+        let proxy_id = self.next_id();
+
+        // Two requests that arrive together may each start a container; that
+        // costs one container too many for a moment, and never hands the same
+        // slot to two users.
+        let mut start_container = false;
+        let (container_id, slot_id) = match self.inner.registry.claim_free_slot(&spec.id, user_id) {
+            Some(claimed) => claimed,
+            None => {
+                let container_id = self.next_id();
+                self.inner.registry.insert_shared(SharedRecord {
+                    container: SharedContainer {
+                        id: container_id.clone(),
+                        spec_id: spec.id.clone(),
+                        status: ProxyStatus::New,
+                        containers: Vec::new(),
+                        slots: (0..slots)
+                            .map(|index| Slot {
+                                id: format!("slot-{index}"),
+                                user_id: None,
+                                target_uri: None,
+                            })
+                            .collect(),
+                    },
+                    spec: spec.clone(),
+                    started_at: Instant::now(),
+                })?;
+                let slot_id = self.inner.registry.claim_slot(&container_id, user_id)?;
+                start_container = true;
+                (container_id, slot_id)
+            }
+        };
+
+        let proxy = Proxy {
+            id: proxy_id.clone(),
+            spec_id: spec.id.clone(),
+            user_id: user_id.to_string(),
+            instance: instance.to_string(),
+            status: ProxyStatus::New,
+            containers: Vec::new(),
+            shared: Some(SharedRef {
+                container_id: container_id.clone(),
+                slot: slot_id.clone(),
+            }),
+        };
+        self.inner.registry.insert(Record {
+            proxy,
+            spec: spec.clone(),
+            started_at: Instant::now(),
+        })?;
+        self.inner.heartbeats.touch(&proxy_id);
+        self.emit(Event::StartRequested {
+            proxy_id: proxy_id.clone(),
+            spec_id: spec.id.clone(),
+            user_id: user_id.to_string(),
+            instance: instance.to_string(),
+        });
+        self.audit("start-requested", &proxy_id, &spec.id);
+
+        if start_container {
+            let engine = self.clone();
+            tokio::spawn(async move {
+                engine.run_start_shared(container_id).await;
+            });
+        } else if let Some(record) = self.inner.registry.get_shared(&container_id)
+            && record.container.status == ProxyStatus::Up
+        {
+            self.mark_slot_up(&proxy_id, &record.container, &slot_id);
+        }
+        Ok(proxy_id)
+    }
+
+    /// Start containers that are started ahead of time, up to what each
+    /// definition asks for. Returns how many were started.
+    ///
+    /// Only definitions that share a container between users are started
+    /// ahead: a container per user has nobody to wait for it.
+    pub fn pre_initialise(&self, specs: &[ProxySpec]) -> usize {
+        let mut started = 0;
+        for spec in specs {
+            let slots = spec.slots.unwrap_or(1);
+            let Some(wanted) = spec.pre_initialise.filter(|wanted| *wanted > 0) else {
+                continue;
+            };
+            if slots < 2 {
+                continue;
+            }
+            let have = self.inner.registry.count_shared(&spec.id);
+            for _ in have..wanted {
+                let container_id = self.next_id();
+                let record = SharedRecord {
+                    container: SharedContainer {
+                        id: container_id.clone(),
+                        spec_id: spec.id.clone(),
+                        status: ProxyStatus::New,
+                        containers: Vec::new(),
+                        slots: (0..slots)
+                            .map(|index| Slot {
+                                id: format!("slot-{index}"),
+                                user_id: None,
+                                target_uri: None,
+                            })
+                            .collect(),
+                    },
+                    spec: spec.clone(),
+                    started_at: Instant::now(),
+                };
+                if self.inner.registry.insert_shared(record).is_err() {
+                    continue;
+                }
+                let engine = self.clone();
+                tokio::spawn(async move {
+                    engine.run_start_shared(container_id).await;
+                });
+                started += 1;
+            }
+        }
+        started
+    }
+
     async fn run_start(&self, proxy_id: String) {
         let Some(record) = self.inner.registry.get(&proxy_id) else {
             return;
@@ -190,6 +367,7 @@ impl Engine {
                     error: error.to_string(),
                 });
                 self.audit("failed", &proxy_id, &error.to_string());
+                self.inner.failures.remember(&proxy_id, error.to_string());
                 let _ = self.inner.backend.stop(&proxy_id).await;
                 self.inner.registry.remove(&proxy_id);
                 self.inner.heartbeats.forget(&proxy_id);
@@ -201,12 +379,12 @@ impl Engine {
         let containers = self
             .inner
             .backend
-            .start(StartRequest {
-                spec: &record.spec,
-                proxy_id: &record.proxy.id,
-                user_id: &record.proxy.user_id,
-                instance: &record.proxy.instance,
-            })
+            .start(StartRequest::private(
+                &record.spec,
+                &record.proxy.id,
+                &record.proxy.user_id,
+                &record.proxy.instance,
+            ))
             .await?;
         let target = containers
             .iter()
@@ -225,6 +403,137 @@ impl Engine {
         Ok(containers)
     }
 
+    /// Start a shared container and wait until every slot answers.
+    async fn start_shared_containers(
+        &self,
+        record: &SharedRecord,
+        slots: u32,
+    ) -> Result<Vec<Container>> {
+        let container_id = record.container.id.as_str();
+        let containers = self
+            .inner
+            .backend
+            .start(StartRequest::shared(&record.spec, container_id, slots))
+            .await?;
+        if containers.len() != slots as usize {
+            return Err(Error::Backend(format!(
+                "the backend reported {} addresses for {slots} slots",
+                containers.len()
+            )));
+        }
+        let mut targets = Vec::new();
+        for container in &containers {
+            targets.push(container.target_uri.clone().ok_or_else(|| {
+                Error::NotReady("the backend reported no address for a slot".to_string())
+            })?);
+        }
+        let waits = targets.iter().map(|target| {
+            wait_ready(
+                &self.inner.probe,
+                self.inner.backend.as_ref(),
+                container_id,
+                target,
+                &self.inner.config.readiness,
+            )
+        });
+        try_join_all(waits).await?;
+        Ok(containers)
+    }
+
+    async fn run_start_shared(&self, shared_id: String) {
+        let Some(record) = self.inner.registry.get_shared(&shared_id) else {
+            return;
+        };
+        let slots = record.container.slots.len() as u32;
+        match self.start_shared_containers(&record, slots).await {
+            Ok(containers) => {
+                let _ = self.inner.registry.update_shared(&shared_id, |record| {
+                    for (slot, container) in
+                        record.container.slots.iter_mut().zip(containers.iter())
+                    {
+                        slot.target_uri = container.target_uri.clone();
+                    }
+                    record.container.containers = containers;
+                    record.container.status = ProxyStatus::Up;
+                });
+                self.emit(Event::SharedStarted {
+                    container_id: shared_id.clone(),
+                    spec_id: record.spec.id.clone(),
+                    slots,
+                });
+                self.audit("shared-up", &shared_id, &record.spec.id);
+
+                let container = self
+                    .inner
+                    .registry
+                    .get_shared(&shared_id)
+                    .map(|record| record.container);
+                let Some(container) = container else { return };
+                for proxy in self.inner.registry.list() {
+                    if let Some(shared) = &proxy.proxy.shared
+                        && shared.container_id == shared_id
+                    {
+                        self.mark_slot_up(&proxy.proxy.id, &container, &shared.slot);
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = self.inner.backend.stop(&shared_id).await;
+                self.inner.registry.remove_shared(&shared_id);
+                for proxy in self.inner.registry.list() {
+                    if proxy
+                        .proxy
+                        .shared
+                        .as_ref()
+                        .is_some_and(|shared| shared.container_id == shared_id)
+                    {
+                        self.emit(Event::Failed {
+                            proxy_id: proxy.proxy.id.clone(),
+                            spec_id: proxy.proxy.spec_id.clone(),
+                            error: error.to_string(),
+                        });
+                        self.audit("failed", &proxy.proxy.id, &error.to_string());
+                        self.inner
+                            .failures
+                            .remember(&proxy.proxy.id, error.to_string());
+                        self.inner.registry.remove(&proxy.proxy.id);
+                        self.inner.heartbeats.forget(&proxy.proxy.id);
+                    }
+                }
+                self.emit(Event::SharedStopped {
+                    container_id: shared_id.clone(),
+                    spec_id: record.spec.id.clone(),
+                    reason: error.to_string(),
+                });
+                self.audit("shared-failed", &shared_id, &error.to_string());
+            }
+        }
+    }
+
+    /// An instance that holds a slot in a container that is up becomes up too.
+    fn mark_slot_up(&self, proxy_id: &str, container: &SharedContainer, slot_id: &str) {
+        let index = container
+            .slots
+            .iter()
+            .position(|slot| slot.id == slot_id)
+            .and_then(|index| container.containers.get(index).cloned());
+        let Some(slot_container) = index else { return };
+        let Some(record) = self.inner.registry.get(proxy_id) else {
+            return;
+        };
+        let _ = self.inner.registry.update(proxy_id, |record| {
+            record.proxy.containers = vec![slot_container];
+            record.proxy.status = ProxyStatus::Up;
+        });
+        self.inner.heartbeats.touch(proxy_id);
+        self.emit(Event::Up {
+            proxy_id: proxy_id.to_string(),
+            spec_id: record.proxy.spec_id.clone(),
+            user_id: record.proxy.user_id.clone(),
+        });
+        self.audit("up", proxy_id, &record.proxy.spec_id);
+    }
+
     pub fn get(&self, proxy_id: &str) -> Option<Proxy> {
         self.inner.registry.get(proxy_id).map(|record| record.proxy)
     }
@@ -235,6 +544,16 @@ impl Engine {
             .list()
             .into_iter()
             .map(|record| record.proxy)
+            .collect()
+    }
+
+    /// The shared containers that exist right now.
+    pub fn shared(&self) -> Vec<SharedContainer> {
+        self.inner
+            .registry
+            .list_shared()
+            .into_iter()
+            .map(|record| record.container)
             .collect()
     }
 
@@ -268,7 +587,14 @@ impl Engine {
             match self.get(proxy_id) {
                 Some(proxy) if proxy.status == wanted => return Ok(proxy),
                 Some(_) => {}
-                None => return Err(Error::UnknownProxy(proxy_id.to_string())),
+                None => {
+                    return Err(match self.inner.failures.take(proxy_id) {
+                        Some(reason) => {
+                            Error::Backend(format!("{proxy_id} could not start: {reason}"))
+                        }
+                        None => Error::UnknownProxy(proxy_id.to_string()),
+                    });
+                }
             }
             if tokio::time::Instant::now() >= deadline {
                 return Err(Error::NotReady(format!(
@@ -285,6 +611,10 @@ impl Engine {
             .registry
             .get(proxy_id)
             .ok_or_else(|| Error::UnknownProxy(proxy_id.to_string()))?;
+        if let Some(shared) = record.proxy.shared.clone() {
+            return self.release_slot(proxy_id, &record, &shared, reason).await;
+        }
+
         self.emit(Event::StopRequested {
             proxy_id: proxy_id.to_string(),
             reason: reason.to_string(),
@@ -305,9 +635,84 @@ impl Engine {
         result
     }
 
+    /// Give a slot back. The container stays while somebody else holds a slot,
+    /// and while pre-initialisation wants it kept warm.
+    async fn release_slot(
+        &self,
+        proxy_id: &str,
+        record: &Record,
+        shared: &SharedRef,
+        reason: &str,
+    ) -> Result<()> {
+        self.emit(Event::StopRequested {
+            proxy_id: proxy_id.to_string(),
+            reason: reason.to_string(),
+        });
+        let _ = self.inner.registry.update(proxy_id, |record| {
+            record.proxy.status = ProxyStatus::Stopping;
+        });
+        self.inner.registry.remove(proxy_id);
+        self.inner.heartbeats.forget(proxy_id);
+        self.emit(Event::Stopped {
+            proxy_id: proxy_id.to_string(),
+            spec_id: record.proxy.spec_id.clone(),
+            user_id: record.proxy.user_id.clone(),
+            reason: reason.to_string(),
+        });
+        self.audit("stopped", proxy_id, reason);
+
+        let _ = self
+            .inner
+            .registry
+            .free_slot(&shared.container_id, &shared.slot);
+        let Some(container) = self.inner.registry.get_shared(&shared.container_id) else {
+            return Ok(());
+        };
+        if container.container.claimed_slots().next().is_some() {
+            return Ok(());
+        }
+        let wanted = container.spec.pre_initialise.unwrap_or(0);
+        let others = self
+            .inner
+            .registry
+            .count_shared(&container.spec.id)
+            .saturating_sub(1);
+        if others < wanted {
+            return Ok(());
+        }
+        self.stop_shared(&shared.container_id, reason).await
+    }
+
+    /// Stop a shared container, whoever holds its slots.
+    async fn stop_shared(&self, shared_id: &str, reason: &str) -> Result<()> {
+        let Some(record) = self.inner.registry.get_shared(shared_id) else {
+            return Ok(());
+        };
+        let _ = self.inner.registry.update_shared(shared_id, |record| {
+            record.container.status = ProxyStatus::Stopping;
+        });
+        let result = self.inner.backend.stop(shared_id).await;
+        self.inner.registry.remove_shared(shared_id);
+        self.emit(Event::SharedStopped {
+            container_id: shared_id.to_string(),
+            spec_id: record.spec.id.clone(),
+            reason: reason.to_string(),
+        });
+        self.audit("shared-stopped", shared_id, reason);
+        result
+    }
+
     pub async fn pause(&self, proxy_id: &str) -> Result<()> {
         if !self.inner.backend.capabilities().pause {
             return Err(Error::Unsupported("pause"));
+        }
+        if let Some(record) = self.inner.registry.get(proxy_id)
+            && record.proxy.shared.is_some()
+        {
+            // Freezing the container would freeze everybody in it.
+            return Err(Error::Unsupported(
+                "pause of an instance in a shared container",
+            ));
         }
         let _ = self.inner.registry.update(proxy_id, |record| {
             record.proxy.status = ProxyStatus::Pausing;
@@ -326,6 +731,13 @@ impl Engine {
     pub async fn resume(&self, proxy_id: &str) -> Result<()> {
         if !self.inner.backend.capabilities().pause {
             return Err(Error::Unsupported("resume"));
+        }
+        if let Some(record) = self.inner.registry.get(proxy_id)
+            && record.proxy.shared.is_some()
+        {
+            return Err(Error::Unsupported(
+                "resume of an instance in a shared container",
+            ));
         }
         let _ = self.inner.registry.update(proxy_id, |record| {
             record.proxy.status = ProxyStatus::Resuming;
@@ -359,7 +771,8 @@ impl Engine {
     }
 
     /// Release every instance that has lived longer than its definition
-    /// allows, however busy it is.
+    /// allows, however busy it is. A shared container that has lived too long
+    /// is stopped with whoever holds its slots.
     pub async fn enforce_max_lifetime(&self) -> usize {
         let mut released = 0;
         for record in self.inner.registry.list() {
@@ -368,6 +781,31 @@ impl Engine {
             };
             if record.started_at.elapsed() > lifetime
                 && self.release(&record.proxy.id, "max-lifetime").await.is_ok()
+            {
+                released += 1;
+            }
+        }
+        for record in self.inner.registry.list_shared() {
+            let Some(lifetime) = record.spec.max_lifetime else {
+                continue;
+            };
+            if record.started_at.elapsed() <= lifetime {
+                continue;
+            }
+            for proxy in self.inner.registry.list() {
+                if proxy
+                    .proxy
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.container_id == record.container.id)
+                {
+                    let _ = self.stop(&proxy.proxy.id, "max-lifetime").await;
+                }
+            }
+            if self
+                .stop_shared(&record.container.id, "max-lifetime")
+                .await
+                .is_ok()
             {
                 released += 1;
             }
@@ -411,8 +849,8 @@ impl Engine {
         })
     }
 
-    /// Stop every instance, when the configuration says so. Returns how many
-    /// were stopped.
+    /// Stop every instance and every shared container, when the configuration
+    /// says so. Returns how many were stopped.
     pub async fn shutdown(&self) -> usize {
         if !self.inner.config.stop_on_shutdown {
             return 0;
@@ -420,6 +858,15 @@ impl Engine {
         let mut stopped = 0;
         for record in self.inner.registry.list() {
             if self.stop(&record.proxy.id, "shutdown").await.is_ok() {
+                stopped += 1;
+            }
+        }
+        for record in self.inner.registry.list_shared() {
+            if self
+                .stop_shared(&record.container.id, "shutdown")
+                .await
+                .is_ok()
+            {
                 stopped += 1;
             }
         }

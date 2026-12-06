@@ -27,10 +27,10 @@ pub enum Behaviour {
 }
 
 struct Running {
-    shutdown: Option<oneshot::Sender<()>>,
-    port: u16,
+    shutdowns: Vec<oneshot::Sender<()>>,
+    ports: Vec<u16>,
     paused: Arc<AtomicBool>,
-    _listener: Option<TcpListener>,
+    _listeners: Vec<TcpListener>,
 }
 
 #[derive(Default)]
@@ -79,12 +79,19 @@ impl TestBackend {
         self.lock().running.len()
     }
 
-    /// The port the instance's upstream listens on.
+    /// The port the instance's upstream listens on. For a shared container
+    /// this is the port of the first slot.
     pub fn port(&self, proxy_id: &str) -> Option<u16> {
+        self.ports(proxy_id).first().copied()
+    }
+
+    /// The ports of every slot of the instance.
+    pub fn ports(&self, proxy_id: &str) -> Vec<u16> {
         self.lock()
             .running
             .get(proxy_id)
-            .map(|running| running.port)
+            .map(|running| running.ports.clone())
+            .unwrap_or_default()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -107,52 +114,74 @@ impl ContainerBackend for TestBackend {
         Box::pin(async move {
             let spec = request.spec;
             let proxy_id = request.proxy_id;
-            let listener = TcpListener::bind("127.0.0.1:0")
-                .await
-                .map_err(|error| Error::Backend(error.to_string()))?;
-            let port = listener
-                .local_addr()
-                .map_err(|error| Error::Backend(error.to_string()))?
-                .port();
             let paused = Arc::new(AtomicBool::new(false));
-            let (shutdown, shutdown_receiver) = oneshot::channel();
-            let keep = match self.behaviour {
-                Behaviour::Ready => {
-                    tokio::spawn(upstream::serve(
-                        listener,
-                        proxy_id.to_string(),
-                        Arc::clone(&paused),
-                        shutdown_receiver,
-                    ));
-                    None
+            let mut shutdowns = Vec::new();
+            let mut ports = Vec::new();
+            let mut listeners = Vec::new();
+            let mut containers = Vec::new();
+            let runtime_values = request.runtime_values();
+
+            // One upstream per slot, as a shared container runs one
+            // application per user.
+            for index in 0..request.slots.max(1) {
+                let listener = TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .map_err(|error| Error::Backend(error.to_string()))?;
+                let port = listener
+                    .local_addr()
+                    .map_err(|error| Error::Backend(error.to_string()))?
+                    .port();
+                let (shutdown, shutdown_receiver) = oneshot::channel();
+                match self.behaviour {
+                    Behaviour::Ready => {
+                        // A container of its own answers under its own name; a
+                        // shared one tells its slots apart.
+                        let name = if request.slots > 1 {
+                            format!("{proxy_id}/{index}")
+                        } else {
+                            proxy_id.to_string()
+                        };
+                        tokio::spawn(upstream::serve(
+                            listener,
+                            name,
+                            Arc::clone(&paused),
+                            shutdown_receiver,
+                        ));
+                    }
+                    Behaviour::NeverAnswers | Behaviour::Unhealthy => {
+                        listeners.push(listener);
+                    }
                 }
-                Behaviour::NeverAnswers | Behaviour::Unhealthy => Some(listener),
-            };
+                shutdowns.push(shutdown);
+                ports.push(port);
+                containers.push(Container {
+                    id: format!("{proxy_id}-{index}"),
+                    name: spec.id.clone(),
+                    target_uri: Some(format!("http://127.0.0.1:{port}")),
+                    runtime_values: runtime_values.clone(),
+                });
+            }
+
             self.lock().running.insert(
                 proxy_id.to_string(),
                 Running {
-                    shutdown: Some(shutdown),
-                    port,
+                    shutdowns,
+                    ports,
                     paused,
-                    _listener: keep,
+                    _listeners: listeners,
                 },
             );
             self.lock().started.push(proxy_id.to_string());
-            Ok(vec![Container {
-                id: format!("{proxy_id}-1"),
-                name: spec.id.clone(),
-                target_uri: Some(format!("http://127.0.0.1:{port}")),
-                runtime_values: request.runtime_values(),
-            }])
+            Ok(containers)
         })
     }
 
     fn stop<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            if let Some(mut running) = self.lock().running.remove(proxy_id)
-                && let Some(shutdown) = running.shutdown.take()
-            {
-                let _ = shutdown.send(());
+            if let Some(mut running) = self.lock().running.remove(proxy_id) {
+                for shutdown in running.shutdowns.drain(..) {
+                    let _ = shutdown.send(());
+                }
             }
             self.lock().stopped.push(proxy_id.to_string());
             Ok(())

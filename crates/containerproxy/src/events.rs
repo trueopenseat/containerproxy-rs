@@ -41,6 +41,18 @@ pub enum Event {
         spec_id: String,
         error: String,
     },
+    /// A container that serves several users is up.
+    SharedStarted {
+        container_id: String,
+        spec_id: String,
+        slots: u32,
+    },
+    /// A container that serves several users is gone.
+    SharedStopped {
+        container_id: String,
+        spec_id: String,
+        reason: String,
+    },
 }
 
 /// Where events go. Implementations must not block for long: they are called
@@ -68,6 +80,8 @@ pub struct Counts {
     pub resumed: u64,
     pub released: u64,
     pub failed: u64,
+    pub shared_started: u64,
+    pub shared_stopped: u64,
 }
 
 /// Counts events. The first sink a server wants.
@@ -100,6 +114,8 @@ impl EventSink for Statistics {
             Event::Resumed { .. } => counts.resumed += 1,
             Event::Released { .. } => counts.released += 1,
             Event::Failed { .. } => counts.failed += 1,
+            Event::SharedStarted { .. } => counts.shared_started += 1,
+            Event::SharedStopped { .. } => counts.shared_stopped += 1,
         }
     }
 }

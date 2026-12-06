@@ -171,12 +171,11 @@ fn spec() -> ProxySpec {
 }
 
 fn request(spec: &ProxySpec) -> StartRequest<'_> {
-    StartRequest {
-        spec,
-        proxy_id: "p1",
-        user_id: "alice",
-        instance: "default",
-    }
+    StartRequest::private(spec, "p1", "alice", "default")
+}
+
+fn shared_request(spec: &ProxySpec, slots: u32) -> StartRequest<'_> {
+    StartRequest::shared(spec, "s1", slots)
 }
 
 fn calls(api: &Api) -> Vec<Call> {
@@ -242,6 +241,72 @@ async fn starting_an_instance_creates_a_pod_and_a_service() {
         service.contains(r#""ports":[{"port":3838,"targetPort":3838}]"#),
         "{service}"
     );
+}
+
+#[tokio::test]
+async fn a_shared_pod_has_one_port_per_slot() {
+    let (url, api, _stop) = fake_api().await;
+    let backend = backend(&url);
+    let spec = spec();
+
+    let containers = backend
+        .start(shared_request(&spec, 3))
+        .await
+        .expect("started");
+
+    let name = KubernetesBackend::resource_name("s1");
+    let targets: Vec<String> = containers
+        .iter()
+        .filter_map(|container| container.target_uri.clone())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            format!("http://{name}.team.svc.cluster.local:3838"),
+            format!("http://{name}.team.svc.cluster.local:3839"),
+            format!("http://{name}.team.svc.cluster.local:3840"),
+        ]
+    );
+
+    let calls = calls(&api);
+    let pod = &calls[0].body;
+    for port in [3838, 3839, 3840] {
+        assert!(
+            pod.contains(&format!("{{\"containerPort\":{port}}}")),
+            "port {port} is exposed: {pod}"
+        );
+    }
+    assert!(
+        pod.contains(r#"{"name":"CONTAINERPROXY_SLOTS","value":"3"}"#),
+        "{pod}"
+    );
+    assert!(
+        !pod.contains("SHINYPROXY_USERNAME"),
+        "a pod without an owner carries nobody's name: {pod}"
+    );
+
+    let service = &calls[1].body;
+    assert!(
+        service.contains(
+            r#""ports":[{"port":3838,"targetPort":3838},{"port":3839,"targetPort":3839},{"port":3840,"targetPort":3840}]"#
+        ),
+        "{service}"
+    );
+}
+
+#[tokio::test]
+async fn slots_that_do_not_fit_above_the_port_are_refused() {
+    let (url, api, _stop) = fake_api().await;
+    let backend = backend(&url);
+    let mut spec = spec();
+    spec.container_port = Some(65_535);
+
+    let error = backend
+        .start(shared_request(&spec, 2))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("do not fit"), "{error}");
+    assert!(calls(&api).is_empty(), "nothing was sent");
 }
 
 #[tokio::test]

@@ -196,11 +196,31 @@ fn volume(index: usize, definition: &str) -> Result<(Volume, VolumeMount)> {
     ))
 }
 
+/// The container ports of a request, one per slot.
+fn slot_ports(request: &StartRequest<'_>) -> Result<Vec<u16>> {
+    let spec = request.spec;
+    let first = spec.container_port.ok_or_else(|| {
+        Error::InvalidSpec(format!(
+            "{}: the kubernetes backend needs container-port",
+            spec.id
+        ))
+    })?;
+    let slots = request.slots.max(1);
+    let last = u32::from(first) + slots - 1;
+    if last > u32::from(u16::MAX) {
+        return Err(Error::InvalidSpec(format!(
+            "{}: {slots} slots do not fit above port {first}",
+            spec.id
+        )));
+    }
+    Ok((first..=last as u16).collect())
+}
+
 fn build_pod(
     request: &StartRequest<'_>,
     config: &KubernetesConfig,
     name: &str,
-    port: u16,
+    ports: &[u16],
 ) -> Result<Pod> {
     let spec = request.spec;
     let runtime_values = request.runtime_values();
@@ -257,9 +277,12 @@ fn build_pod(
                 name: "app".to_string(),
                 image: spec.container_image.clone(),
                 command: spec.command.clone(),
-                ports: vec![ContainerPort {
-                    container_port: port,
-                }],
+                ports: ports
+                    .iter()
+                    .map(|port| ContainerPort {
+                        container_port: *port,
+                    })
+                    .collect(),
                 env,
                 volume_mounts,
                 image_pull_policy: config.image_pull_policy.clone(),
@@ -273,7 +296,7 @@ fn build_pod(
     })
 }
 
-fn build_service(config: &KubernetesConfig, name: &str, port: u16) -> Service {
+fn build_service(config: &KubernetesConfig, name: &str, ports: &[u16]) -> Service {
     Service {
         api_version: "v1".to_string(),
         kind: "Service".to_string(),
@@ -284,10 +307,13 @@ fn build_service(config: &KubernetesConfig, name: &str, port: u16) -> Service {
         },
         spec: ServiceSpec {
             selector: BTreeMap::from([(SELECTOR.to_string(), name.to_string())]),
-            ports: vec![ServicePort {
-                port,
-                target_port: port,
-            }],
+            ports: ports
+                .iter()
+                .map(|port| ServicePort {
+                    port: *port,
+                    target_port: *port,
+                })
+                .collect(),
         },
     }
 }
@@ -304,18 +330,13 @@ impl ContainerBackend for KubernetesBackend {
 
     fn start<'a>(&'a self, request: StartRequest<'a>) -> BoxFuture<'a, Result<Vec<Container>>> {
         Box::pin(async move {
-            let port = request.spec.container_port.ok_or_else(|| {
-                Error::InvalidSpec(format!(
-                    "{}: the kubernetes backend needs container-port",
-                    request.spec.id
-                ))
-            })?;
+            let ports = slot_ports(&request)?;
             let name = Self::resource_name(request.proxy_id);
             let namespace = self.config.namespace.as_str();
 
-            let pod = build_pod(&request, &self.config, &name, port)?;
+            let pod = build_pod(&request, &self.config, &name, &ports)?;
             self.client.create_pod(namespace, &pod).await?;
-            let service = build_service(&self.config, &name, port);
+            let service = build_service(&self.config, &name, &ports);
             if let Err(error) = self.client.create_service(namespace, &service).await {
                 // Without the service the instance cannot be reached, so the
                 // pod is not left behind.
@@ -323,12 +344,19 @@ impl ContainerBackend for KubernetesBackend {
                 return Err(error);
             }
 
-            Ok(vec![Container {
-                id: name.clone(),
-                name: name.clone(),
-                target_uri: Some(self.target_uri(&name, port)),
-                runtime_values: request.runtime_values(),
-            }])
+            // One address per slot, in slot order.
+            let runtime_values = request.runtime_values();
+            let containers = ports
+                .iter()
+                .enumerate()
+                .map(|(index, port)| Container {
+                    id: name.clone(),
+                    name: format!("{name}-{index}"),
+                    target_uri: Some(self.target_uri(&name, *port)),
+                    runtime_values: runtime_values.clone(),
+                })
+                .collect();
+            Ok(containers)
         })
     }
 

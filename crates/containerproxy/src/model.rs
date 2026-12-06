@@ -70,6 +70,17 @@ pub struct Proxy {
     pub status: ProxyStatus,
     #[serde(default)]
     pub containers: Vec<Container>,
+    /// The shared container and slot this instance is one of, when the
+    /// definition shares containers between users.
+    #[serde(default)]
+    pub shared: Option<SharedRef>,
+}
+
+/// Which shared container, and which slot in it, an instance is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedRef {
+    pub container_id: String,
+    pub slot: String,
 }
 
 /// One entry of the static app list: what to start, and the limits that apply
@@ -117,6 +128,16 @@ pub struct ProxySpec {
     /// The command to run instead of the image's own.
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    /// How many users one container of this app serves. `None` and `Some(1)`
+    /// mean a container per user; more means a container that several users
+    /// share, one slot each.
+    #[serde(default)]
+    pub slots: Option<u32>,
+    /// How many shared containers of this app to keep started ahead of time,
+    /// so that the next user does not wait for one. Only definitions with more
+    /// than one slot are started ahead.
+    #[serde(default)]
+    pub pre_initialise: Option<u32>,
 }
 
 /// One user slot inside a container that was started ahead of time and is not
@@ -131,6 +152,40 @@ pub struct Slot {
     /// The user holding the slot, once one does.
     #[serde(default)]
     pub user_id: Option<String>,
+    /// Where the application of this slot answers, once it is known.
+    #[serde(default)]
+    pub target_uri: Option<String>,
+}
+
+/// One container that serves several users at once: one slot per user.
+///
+/// The container is started without an owner. A user who asks for the app is
+/// given a free slot; the slot stays theirs until their instance is released.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedContainer {
+    pub id: String,
+    pub spec_id: String,
+    pub status: ProxyStatus,
+    /// What the backend reported, one entry per slot, in slot order.
+    #[serde(default)]
+    pub containers: Vec<Container>,
+    pub slots: Vec<Slot>,
+}
+
+impl SharedContainer {
+    /// The slots nobody holds.
+    pub fn free_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.slots.iter().filter(|slot| slot.user_id.is_none())
+    }
+
+    /// The slots somebody holds.
+    pub fn claimed_slots(&self) -> impl Iterator<Item = &Slot> {
+        self.slots.iter().filter(|slot| slot.user_id.is_some())
+    }
+
+    pub fn slot(&self, id: &str) -> Option<&Slot> {
+        self.slots.iter().find(|slot| slot.id == id)
+    }
 }
 
 #[cfg(test)]
@@ -176,6 +231,7 @@ mod tests {
                     kind: RuntimeValueKind::Env,
                 }],
             }],
+            shared: None,
         };
         let json = serde_json::to_string(&proxy).expect("serialise");
         let back: Proxy = serde_json::from_str(&json).expect("deserialise");

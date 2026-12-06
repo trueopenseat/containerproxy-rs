@@ -31,6 +31,8 @@ struct Daemon {
     running: Mutex<bool>,
     published_port: Mutex<String>,
     refuse_create: Mutex<bool>,
+    /// How many ports the container publishes, one per slot.
+    slots: Mutex<u32>,
 }
 
 fn json(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
@@ -89,11 +91,27 @@ async fn handle(
         ("POST", request) if request.ends_with("/unpause") => empty(StatusCode::NO_CONTENT),
         ("GET", request) if request.ends_with("/json") => {
             let running = *state.running.lock().expect("lock");
-            let port = state.published_port.lock().expect("lock").clone();
+            let first: u16 = state
+                .published_port
+                .lock()
+                .expect("lock")
+                .parse()
+                .expect("a port");
+            let slots = *state.slots.lock().expect("lock");
+            let ports: Vec<String> = (0..slots)
+                .map(|index| {
+                    let container = 3838 + index;
+                    let host = first + index as u16;
+                    format!(
+                        "\"{container}/tcp\":[{{\"HostIp\":\"0.0.0.0\",\"HostPort\":\"{host}\"}}]"
+                    )
+                })
+                .collect();
             json(
                 StatusCode::OK,
                 &format!(
-                    r#"{{"State":{{"Running":{running}}},"NetworkSettings":{{"Ports":{{"3838/tcp":[{{"HostIp":"0.0.0.0","HostPort":"{port}"}}]}}}}}}"#
+                    r#"{{"State":{{"Running":{running}}},"NetworkSettings":{{"Ports":{{{}}}}}}}"#,
+                    ports.join(",")
                 ),
             )
         }
@@ -111,6 +129,7 @@ async fn fake_daemon() -> (String, Arc<Daemon>, oneshot::Sender<()>) {
         running: Mutex::new(true),
         published_port: Mutex::new("32768".to_string()),
         refuse_create: Mutex::new(false),
+        slots: Mutex::new(1),
     });
     let (stop, mut stopped) = oneshot::channel();
     let state = Arc::clone(&daemon);
@@ -161,12 +180,7 @@ async fn starting_an_instance_creates_starts_and_inspects_a_container() {
     let spec = spec();
 
     let containers = backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect("started");
 
@@ -217,12 +231,7 @@ async fn a_named_host_port_is_published_as_given() {
     spec.host_port = Some(8080);
 
     backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect("started");
 
@@ -240,12 +249,7 @@ async fn stopping_an_instance_removes_its_container() {
     let backend = backend(&url);
     let spec = spec();
     backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect("started");
 
@@ -264,12 +268,7 @@ async fn health_follows_the_daemon() {
     let backend = backend(&url);
     let spec = spec();
     backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect("started");
 
@@ -284,12 +283,7 @@ async fn pausing_and_resuming_reach_the_daemon() {
     let backend = backend(&url);
     let spec = spec();
     backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect("started");
 
@@ -309,12 +303,7 @@ async fn a_definition_without_a_container_port_is_refused() {
     spec.container_port = None;
 
     let result = backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await;
     assert!(result.is_err());
     assert!(
@@ -331,12 +320,7 @@ async fn a_daemon_error_becomes_a_backend_error() {
     let spec = spec();
 
     let error = backend
-        .start(StartRequest {
-            spec: &spec,
-            proxy_id: "p1",
-            user_id: "alice",
-            instance: "default",
-        })
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
         .await
         .expect_err("refused");
     assert!(
@@ -377,5 +361,85 @@ async fn the_engine_removes_a_container_that_never_answers() {
             .iter()
             .any(|call| call.method == "DELETE" && call.path.contains("/containers/cid-1")),
         "the container was removed: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_container_publishes_one_port_per_slot() {
+    let (url, daemon, _stop) = fake_daemon().await;
+    *daemon.slots.lock().expect("lock") = 3;
+    let backend = backend(&url);
+    let spec = spec();
+
+    let containers = backend
+        .start(StartRequest::shared(&spec, "s1", 3))
+        .await
+        .expect("started");
+
+    let targets: Vec<&str> = containers
+        .iter()
+        .filter_map(|container| container.target_uri.as_deref())
+        .collect();
+    assert_eq!(
+        targets,
+        vec![
+            "http://127.0.0.1:32768",
+            "http://127.0.0.1:32769",
+            "http://127.0.0.1:32770",
+        ]
+    );
+    assert!(
+        containers.iter().all(|container| container.id == "cid-1"),
+        "one container serves every slot"
+    );
+
+    let calls = daemon.calls.lock().expect("lock").clone();
+    let create = &calls[0].body;
+    for port in [3838, 3839, 3840] {
+        assert!(
+            create.contains(&format!("\"{port}/tcp\"")),
+            "port {port} is published: {create}"
+        );
+    }
+    assert!(create.contains("CONTAINERPROXY_SLOTS=3"), "{create}");
+    assert!(
+        !create.contains("SHINYPROXY_USERNAME"),
+        "a container without an owner carries nobody's name: {create}"
+    );
+}
+
+#[tokio::test]
+async fn a_shared_container_cannot_name_a_host_port() {
+    let (url, daemon, _stop) = fake_daemon().await;
+    let backend = backend(&url);
+    let mut spec = spec();
+    spec.host_port = Some(8080);
+
+    let error = backend
+        .start(StartRequest::shared(&spec, "s1", 2))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("host port"), "{error}");
+    assert!(
+        daemon.calls.lock().expect("lock").is_empty(),
+        "nothing was sent"
+    );
+}
+
+#[tokio::test]
+async fn slots_that_do_not_fit_above_the_port_are_refused() {
+    let (url, daemon, _stop) = fake_daemon().await;
+    let backend = backend(&url);
+    let mut spec = spec();
+    spec.container_port = Some(65_535);
+
+    let error = backend
+        .start(StartRequest::shared(&spec, "s1", 2))
+        .await
+        .expect_err("refused");
+    assert!(error.to_string().contains("do not fit"), "{error}");
+    assert!(
+        daemon.calls.lock().expect("lock").is_empty(),
+        "nothing was sent"
     );
 }
