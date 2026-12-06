@@ -19,7 +19,7 @@ before the next starts.
 | E0 | Model, backend contract, dispatch rule and heartbeat rules: done |
 | E1 | Done: 11 lifecycle tests |
 | E2 | Done: 6 proxy tests, HTTP and WebSocket |
-| E3 | Docker done: 8 tests against a fake daemon. Kubernetes next |
+| E3 | Done: Docker, 8 tests against a fake daemon; Kubernetes, 13 tests against a fake API server |
 | E4 to E6 | Not started |
 
 ## What "verified" means here
@@ -29,3 +29,7 @@ starts a real HTTP and WebSocket upstream on a loopback port and puts a minimal
 gateway in front of the engine. The container backends of E3 cannot be verified
 that way: they need a container runtime, which CI does not have. They are tested
 against a fake API server instead, and the difference is stated in their tests.
+
+Two things in the Kubernetes backend are therefore compiled but not exercised:
+the TLS settings, because the fake API server speaks plain HTTP, and the
+in-cluster settings, which are read from files the kubelet mounts.

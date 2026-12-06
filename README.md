@@ -11,10 +11,12 @@ reverse proxy. `Engine` starts an instance in the background, waits for its
 container to answer, routes HTTP and WebSocket traffic into it, counts
 heartbeats, and releases what is idle or too old.
 
-Stage E3 is half done: `containerproxy-docker` starts one container per
-instance through the Docker Engine API, over a Unix socket or TCP. It is tested
-against a fake daemon, because no container runtime runs in CI. Kubernetes is
-the other half.
+Stage E3 is done. `containerproxy-docker` starts one container per instance
+through the Docker Engine API, over a Unix socket or TCP.
+`containerproxy-kubernetes` starts one pod per instance with a service in front
+of it, and reaches it by the service name. Both talk to the API themselves, so
+every request they make is checked against a fake API server in the tests; no
+container runtime runs in CI, so neither is verified against a real one.
 
 ## Layout
 
@@ -32,6 +34,8 @@ crates/containerproxy
   src/audit.rs       the audit log
 crates/containerproxy-docker
   the Docker backend: its own Engine API client, over a Unix socket or TCP
+crates/containerproxy-kubernetes
+  the Kubernetes backend: a pod and a service per instance, its own API client
 crates/containerproxy-test
   an in-process backend and gateway, for testing servers built on the engine
 ```

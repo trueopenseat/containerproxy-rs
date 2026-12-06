@@ -13,6 +13,7 @@ authors = ["trueseat"]
 containerproxy = { path = "crates/containerproxy" }
 containerproxy-test = { path = "crates/containerproxy-test" }
 containerproxy-docker = { path = "crates/containerproxy-docker" }
+containerproxy-kubernetes = { path = "crates/containerproxy-kubernetes" }
 bytes = "1"
 futures-util = "0.3"
 http = "1"
