@@ -6,9 +6,11 @@ signed-in users builds on it.
 
 ## Status
 
-Skeleton. The model, the backend contract, the dispatch rule and the heartbeat
-rules are defined and tested; no container is started yet. The API will change
-without notice until the first release.
+Stages E0 to E2 of `STAGES.md` are done: the model, the lifecycle and the
+reverse proxy. `Engine` starts an instance in the background, waits for its
+container to answer, routes HTTP and WebSocket traffic into it, counts
+heartbeats, and releases what is idle or too old. The container backends are
+the next stage.
 
 ## Layout
 
@@ -17,15 +19,22 @@ crates/containerproxy
   src/model.rs       the app definition, the instance, its containers, slots
   src/backend.rs     the contract a container runtime implements
   src/dispatcher.rs  which instance serves a request, and whether one may start
-  src/heartbeat.rs   when an unused instance is released
-  src/error.rs
+  src/heartbeat.rs   when an unused instance is released, and who was heard from
+  src/readiness.rs   how long a starting container is given to answer
+  src/registry.rs    the instances that exist right now
+  src/engine.rs      start, stop, pause, release, maximum lifetime, maintenance
+  src/proxy.rs       forwarding: HTTP, and WebSocket with ping injection
+  src/events.rs      what happened, and the counters
+  src/audit.rs       the audit log
+crates/containerproxy-test
+  an in-process backend and gateway, for testing servers built on the engine
 ```
 
 ## Build and test
 
 ```sh
 cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo fmt --all --check
 ```
 

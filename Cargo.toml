@@ -10,5 +10,16 @@ repository = "https://github.com/trueopenseat/containerproxy-rs"
 authors = ["trueseat"]
 
 [workspace.dependencies]
+containerproxy = { path = "crates/containerproxy" }
+containerproxy-test = { path = "crates/containerproxy-test" }
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "server"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
+tokio-tungstenite = "0.26"
+tungstenite = "0.26"

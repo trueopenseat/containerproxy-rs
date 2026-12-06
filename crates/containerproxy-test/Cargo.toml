@@ -1,0 +1,23 @@
+[package]
+name = "containerproxy-test"
+description = "An in-process container backend and gateway, for testing servers built on containerproxy."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+base64 = "0.22"
+bytes.workspace = true
+containerproxy.workspace = true
+futures-util.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+sha1 = "0.10"
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tungstenite.workspace = true

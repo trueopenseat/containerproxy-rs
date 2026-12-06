@@ -5,13 +5,21 @@
 //! endorsed by, or derived from OpenAnalytics' ContainerProxy; no code of that
 //! project is included. See the NOTICE file.
 //!
-//! Status: skeleton. The model, the backend contract, the dispatch rule and
-//! the heartbeat rules are defined and tested. Nothing starts a container yet.
+//! Status: stages E0 to E2 of `STAGES.md`. The lifecycle and the reverse proxy
+//! work; the container backends are separate crates.
 
+pub mod audit;
 pub mod backend;
 pub mod dispatcher;
+pub mod engine;
 pub mod error;
+pub mod events;
 pub mod heartbeat;
 pub mod model;
+pub mod proxy;
+pub mod readiness;
+pub mod registry;
 
+pub use engine::{Engine, EngineConfig};
 pub use error::{Error, Result};
+pub use events::{Event, EventSink, Statistics};

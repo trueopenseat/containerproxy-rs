@@ -1,4 +1,6 @@
-use std::time::Duration;
+use std::collections::HashMap;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// When an instance that nobody is using is released.
 ///
@@ -52,6 +54,53 @@ pub enum ReleaseStrategy {
     Pause,
 }
 
+/// When each instance was last heard from.
+#[derive(Debug, Default)]
+pub struct Heartbeats {
+    last: Mutex<HashMap<String, Instant>>,
+}
+
+impl Heartbeats {
+    /// Record that the instance is in use right now.
+    pub fn touch(&self, id: &str) {
+        self.lock().insert(id.to_string(), Instant::now());
+    }
+
+    pub fn last(&self, id: &str) -> Option<Instant> {
+        self.lock().get(id).copied()
+    }
+
+    pub fn forget(&self, id: &str) {
+        self.lock().remove(id);
+    }
+
+    pub fn len(&self) -> usize {
+        self.lock().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
+    /// The instances that have been silent for longer than the timeout.
+    pub fn idle(&self, config: &HeartbeatConfig) -> Vec<String> {
+        if !config.idle_cleanup_enabled() {
+            return Vec::new();
+        }
+        self.lock()
+            .iter()
+            .filter(|(_, last)| config.should_release(last.elapsed()))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.last
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +126,25 @@ mod tests {
         let config = HeartbeatConfig::new(Duration::from_secs(10), Duration::ZERO);
         assert!(!config.idle_cleanup_enabled());
         assert!(!config.should_release(Duration::from_secs(86_400)));
+    }
+
+    #[test]
+    fn a_fresh_heartbeat_is_not_idle() {
+        let heartbeats = Heartbeats::default();
+        heartbeats.touch("p1");
+        let config = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_secs(60));
+        assert!(heartbeats.idle(&config).is_empty());
+        assert!(heartbeats.last("p1").is_some());
+        heartbeats.forget("p1");
+        assert!(heartbeats.last("p1").is_none());
+    }
+
+    #[test]
+    fn a_silent_instance_is_idle() {
+        let heartbeats = Heartbeats::default();
+        heartbeats.touch("p1");
+        let config = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_millis(1));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(heartbeats.idle(&config), vec!["p1".to_string()]);
     }
 }

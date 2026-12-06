@@ -35,6 +35,12 @@ pub trait ContainerBackend: Send + Sync {
     /// Stop every container of the instance.
     fn stop<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<()>>;
 
+    /// Whether the containers of the instance are still running. Asked while
+    /// waiting for a container to answer, so that a crashed one fails fast.
+    fn healthy<'a>(&'a self, _proxy_id: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async { Ok(true) })
+    }
+
     /// Pause the instance. The default refuses, which is what a backend
     /// without the capability does.
     fn pause<'a>(&'a self, _proxy_id: &'a str) -> BoxFuture<'a, Result<()>> {

@@ -1,0 +1,263 @@
+use containerproxy::backend::ContainerBackend;
+use containerproxy::dispatcher::OnePerUser;
+use containerproxy::engine::{Engine, EngineConfig};
+use containerproxy::events::Statistics;
+use containerproxy::heartbeat::{HeartbeatConfig, ReleaseStrategy};
+use containerproxy::model::{ProxySpec, ProxyStatus};
+use containerproxy::readiness::Readiness;
+use containerproxy_test::{Behaviour, TestBackend};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+fn spec(id: &str) -> ProxySpec {
+    ProxySpec {
+        id: id.to_string(),
+        display_name: None,
+        container_image: "image".to_string(),
+        max_instances: None,
+        heartbeat_timeout: None,
+        max_lifetime: None,
+    }
+}
+
+fn engine(backend: Arc<TestBackend>, config: EngineConfig) -> Engine {
+    Engine::new(
+        backend,
+        Arc::new(OnePerUser {
+            default_max_instances: 1,
+            max_total_instances: None,
+        }),
+        config,
+    )
+}
+
+fn quick() -> EngineConfig {
+    EngineConfig {
+        readiness: Readiness {
+            budget: Duration::from_millis(600),
+            request_timeout: Duration::from_millis(100),
+            fast_attempts: 2,
+            fast_timeout: Duration::from_millis(50),
+        },
+        ..EngineConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn an_instance_becomes_up_and_can_be_stopped() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    assert_eq!(proxy.status, ProxyStatus::Up);
+    assert_eq!(proxy.user_id, "alice");
+    assert_eq!(backend.started(), vec![proxy.id.clone()]);
+    assert_eq!(backend.running(), 1);
+    assert!(engine.target(&proxy.id).is_some());
+
+    engine.stop(&proxy.id, "test").await.expect("stopped");
+    assert!(engine.get(&proxy.id).is_none());
+    assert_eq!(backend.running(), 0);
+    assert_eq!(backend.stopped(), vec![proxy.id]);
+}
+
+#[tokio::test]
+async fn a_second_instance_of_one_app_for_one_user_is_refused() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let first = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    let refused = engine.request_start(&spec("demo"), "alice", "second");
+    assert!(refused.is_err());
+
+    // Another user, and another app for the same user, are both fine.
+    engine
+        .start(&spec("demo"), "bob", "default")
+        .await
+        .expect("up");
+    engine
+        .start(&spec("other"), "alice", "default")
+        .await
+        .expect("up");
+    assert_eq!(backend.running(), 3);
+    assert!(engine.get(&first.id).is_some());
+}
+
+#[tokio::test]
+async fn an_instance_that_never_answers_fails_and_leaves_nothing_behind() {
+    let backend = Arc::new(TestBackend::with_behaviour(Behaviour::NeverAnswers));
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let result = engine.start(&spec("demo"), "alice", "default").await;
+    assert!(result.is_err());
+    assert!(engine.list().is_empty());
+    assert_eq!(backend.running(), 0, "the backend is told to clean up");
+}
+
+#[tokio::test]
+async fn a_container_that_is_gone_fails_fast() {
+    let backend = Arc::new(TestBackend::with_behaviour(Behaviour::Unhealthy));
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let started = Instant::now();
+    let result = engine.start(&spec("demo"), "alice", "default").await;
+    assert!(result.is_err());
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "the wait ended before the budget: {:?}",
+        started.elapsed()
+    );
+    assert!(engine.list().is_empty());
+}
+
+#[tokio::test]
+async fn an_idle_instance_is_released() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_millis(50));
+    let engine = engine(Arc::clone(&backend), config);
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    assert_eq!(engine.release_idle().await, 0, "a fresh instance is in use");
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(engine.release_idle().await, 1);
+    assert!(engine.get(&proxy.id).is_none());
+    assert_eq!(backend.running(), 0);
+}
+
+#[tokio::test]
+async fn a_heartbeat_keeps_an_instance_alive() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_millis(80));
+    let engine = engine(Arc::clone(&backend), config);
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    engine.heartbeat(&proxy.id);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(engine.release_idle().await, 0, "the heartbeat was recent");
+    assert!(engine.get(&proxy.id).is_some());
+}
+
+#[tokio::test]
+async fn an_instance_that_lives_too_long_is_released() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let mut definition = spec("demo");
+    definition.max_lifetime = Some(Duration::from_millis(50));
+    let proxy = engine
+        .start(&definition, "alice", "default")
+        .await
+        .expect("up");
+
+    assert_eq!(engine.enforce_max_lifetime().await, 0);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(engine.enforce_max_lifetime().await, 1);
+    assert!(engine.get(&proxy.id).is_none());
+}
+
+#[tokio::test]
+async fn an_idle_instance_is_paused_when_that_is_the_strategy() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_millis(50));
+    config.release_strategy = ReleaseStrategy::Pause;
+    let engine = engine(Arc::clone(&backend), config);
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(engine.release_idle().await, 1);
+    assert_eq!(
+        engine.get(&proxy.id).map(|proxy| proxy.status),
+        Some(ProxyStatus::Paused)
+    );
+    assert_eq!(backend.running(), 1, "a paused container is not stopped");
+
+    engine.resume(&proxy.id).await.expect("resumed");
+    assert_eq!(
+        engine.get(&proxy.id).map(|proxy| proxy.status),
+        Some(ProxyStatus::Up)
+    );
+}
+
+#[tokio::test]
+async fn events_are_counted() {
+    let backend = Arc::new(TestBackend::new());
+    let statistics = Arc::new(Statistics::default());
+    let engine = engine(Arc::clone(&backend), quick()).with_events(statistics.clone());
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    engine.stop(&proxy.id, "test").await.expect("stopped");
+
+    let counts = statistics.counts();
+    assert_eq!(counts.start_requested, 1);
+    assert_eq!(counts.up, 1);
+    assert_eq!(counts.stop_requested, 1);
+    assert_eq!(counts.stopped, 1);
+    assert_eq!(counts.failed, 0);
+}
+
+#[tokio::test]
+async fn shutdown_stops_every_instance() {
+    let backend = Arc::new(TestBackend::new());
+    let dispatcher = Arc::new(OnePerUser {
+        default_max_instances: 5,
+        max_total_instances: None,
+    });
+    let engine = Engine::new(
+        Arc::clone(&backend) as Arc<dyn ContainerBackend>,
+        dispatcher,
+        quick(),
+    );
+
+    engine
+        .start(&spec("demo"), "alice", "one")
+        .await
+        .expect("up");
+    engine
+        .start(&spec("demo"), "alice", "two")
+        .await
+        .expect("up");
+    assert_eq!(engine.shutdown().await, 2);
+    assert!(engine.list().is_empty());
+    assert_eq!(backend.running(), 0);
+}
+
+#[tokio::test]
+async fn the_maintenance_task_releases_an_idle_instance() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(20), Duration::from_millis(40));
+    config.max_lifetime_check_interval = Duration::from_millis(10_000);
+    let engine = engine(Arc::clone(&backend), config);
+    let maintenance = engine.spawn_maintenance();
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(engine.get(&proxy.id).is_none(), "the task released it");
+    maintenance.abort();
+}
