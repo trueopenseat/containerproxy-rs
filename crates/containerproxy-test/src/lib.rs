@@ -154,7 +154,18 @@ impl ContainerBackend for TestBackend {
             let mut ports = Vec::new();
             let mut listeners = Vec::new();
             let mut containers = Vec::new();
-            let runtime_values = request.runtime_values();
+            // What the definition asks for, then what the engine adds: the
+            // backends of the real runtimes put them together this way.
+            let mut runtime_values: Vec<RuntimeValue> = spec
+                .env
+                .iter()
+                .map(|(key, value)| RuntimeValue {
+                    key: key.clone(),
+                    value: value.clone(),
+                    kind: RuntimeValueKind::Env,
+                })
+                .collect();
+            runtime_values.extend(request.runtime_values());
 
             // One upstream per slot, as a shared container runs one
             // application per user.
