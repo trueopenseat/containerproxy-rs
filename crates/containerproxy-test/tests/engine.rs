@@ -12,11 +12,8 @@ use std::time::{Duration, Instant};
 fn spec(id: &str) -> ProxySpec {
     ProxySpec {
         id: id.to_string(),
-        display_name: None,
         container_image: "image".to_string(),
-        max_instances: None,
-        heartbeat_timeout: None,
-        max_lifetime: None,
+        ..ProxySpec::default()
     }
 }
 

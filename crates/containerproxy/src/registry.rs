@@ -113,11 +113,8 @@ mod tests {
             },
             spec: ProxySpec {
                 id: spec_id.into(),
-                display_name: None,
                 container_image: "image".into(),
-                max_instances: None,
-                heartbeat_timeout: None,
-                max_lifetime: None,
+                ..ProxySpec::default()
             },
             started_at: Instant::now(),
         }

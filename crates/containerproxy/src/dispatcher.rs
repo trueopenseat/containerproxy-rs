@@ -54,11 +54,9 @@ mod tests {
     fn spec(max_instances: Option<u32>) -> ProxySpec {
         ProxySpec {
             id: "shiny-demo".into(),
-            display_name: None,
             container_image: "openanalytics/shiny-proxy-demo".into(),
             max_instances,
-            heartbeat_timeout: None,
-            max_lifetime: None,
+            ..ProxySpec::default()
         }
     }
 

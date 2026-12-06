@@ -19,7 +19,8 @@ before the next starts.
 | E0 | Model, backend contract, dispatch rule and heartbeat rules: done |
 | E1 | Done: 11 lifecycle tests |
 | E2 | Done: 6 proxy tests, HTTP and WebSocket |
-| E3 to E6 | Not started |
+| E3 | Docker done: 8 tests against a fake daemon. Kubernetes next |
+| E4 to E6 | Not started |
 
 ## What "verified" means here
 

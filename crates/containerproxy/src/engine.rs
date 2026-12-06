@@ -1,5 +1,5 @@
 use crate::audit::{AuditEntry, AuditSink, NoAudit};
-use crate::backend::ContainerBackend;
+use crate::backend::{ContainerBackend, StartRequest};
 use crate::dispatcher::ProxyDispatcher;
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, NoEvents};
@@ -201,7 +201,12 @@ impl Engine {
         let containers = self
             .inner
             .backend
-            .start(&record.spec, &record.proxy.id)
+            .start(StartRequest {
+                spec: &record.spec,
+                proxy_id: &record.proxy.id,
+                user_id: &record.proxy.user_id,
+                instance: &record.proxy.instance,
+            })
             .await?;
         let target = containers
             .iter()

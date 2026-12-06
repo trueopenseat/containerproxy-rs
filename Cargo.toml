@@ -12,6 +12,7 @@ authors = ["trueseat"]
 [workspace.dependencies]
 containerproxy = { path = "crates/containerproxy" }
 containerproxy-test = { path = "crates/containerproxy-test" }
+containerproxy-docker = { path = "crates/containerproxy-docker" }
 bytes = "1"
 futures-util = "0.3"
 http = "1"

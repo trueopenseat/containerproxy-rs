@@ -9,8 +9,12 @@ signed-in users builds on it.
 Stages E0 to E2 of `STAGES.md` are done: the model, the lifecycle and the
 reverse proxy. `Engine` starts an instance in the background, waits for its
 container to answer, routes HTTP and WebSocket traffic into it, counts
-heartbeats, and releases what is idle or too old. The container backends are
-the next stage.
+heartbeats, and releases what is idle or too old.
+
+Stage E3 is half done: `containerproxy-docker` starts one container per
+instance through the Docker Engine API, over a Unix socket or TCP. It is tested
+against a fake daemon, because no container runtime runs in CI. Kubernetes is
+the other half.
 
 ## Layout
 
@@ -26,6 +30,8 @@ crates/containerproxy
   src/proxy.rs       forwarding: HTTP, and WebSocket with ping injection
   src/events.rs      what happened, and the counters
   src/audit.rs       the audit log
+crates/containerproxy-docker
+  the Docker backend: its own Engine API client, over a Unix socket or TCP
 crates/containerproxy-test
   an in-process backend and gateway, for testing servers built on the engine
 ```

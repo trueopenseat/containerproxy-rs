@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// The state of one app instance.
@@ -73,7 +74,10 @@ pub struct Proxy {
 
 /// One entry of the static app list: what to start, and the limits that apply
 /// to it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// One container per instance is what the engine starts today; the settings
+/// below describe it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxySpec {
     pub id: String,
     #[serde(default)]
@@ -91,6 +95,28 @@ pub struct ProxySpec {
     /// unlimited.
     #[serde(default)]
     pub max_lifetime: Option<Duration>,
+    /// The port the application listens on inside the container.
+    #[serde(default)]
+    pub container_port: Option<u16>,
+    /// The host port to publish it on. The runtime picks a free one when this
+    /// is not set.
+    #[serde(default)]
+    pub host_port: Option<u16>,
+    /// Environment variables for the container.
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    /// Labels for the container.
+    #[serde(default)]
+    pub labels: BTreeMap<String, String>,
+    /// Volumes, as `source:target:mode`.
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    /// The network to attach the container to.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// The command to run instead of the image's own.
+    #[serde(default)]
+    pub command: Option<Vec<String>>,
 }
 
 /// One user slot inside a container that was started ahead of time and is not
@@ -157,7 +183,7 @@ mod tests {
     }
 
     #[test]
-    fn a_spec_leaves_its_limits_unset_when_they_are_absent() {
+    fn a_spec_leaves_everything_unset_that_is_absent() {
         let spec: ProxySpec = serde_json::from_str(
             r#"{"id":"shiny-demo","container_image":"openanalytics/shiny-proxy-demo"}"#,
         )
@@ -165,5 +191,21 @@ mod tests {
         assert_eq!(spec.max_instances, None);
         assert_eq!(spec.heartbeat_timeout, None);
         assert_eq!(spec.max_lifetime, None);
+        assert_eq!(spec.container_port, None);
+        assert!(spec.env.is_empty());
+        assert!(spec.volumes.is_empty());
+    }
+
+    #[test]
+    fn a_spec_carries_its_container_settings() {
+        let spec: ProxySpec = serde_json::from_str(
+            r#"{"id":"demo","container_image":"image","container_port":3838,
+                "env":{"FOO":"bar"},"volumes":["/data:/data:ro"],"network":"apps"}"#,
+        )
+        .expect("deserialise");
+        assert_eq!(spec.container_port, Some(3838));
+        assert_eq!(spec.env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(spec.volumes, vec!["/data:/data:ro".to_string()]);
+        assert_eq!(spec.network.as_deref(), Some("apps"));
     }
 }

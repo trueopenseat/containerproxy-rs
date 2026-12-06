@@ -16,11 +16,8 @@ use tokio_tungstenite::tungstenite::Message;
 fn spec() -> ProxySpec {
     ProxySpec {
         id: "demo".to_string(),
-        display_name: None,
         container_image: "image".to_string(),
-        max_instances: None,
-        heartbeat_timeout: None,
-        max_lifetime: None,
+        ..ProxySpec::default()
     }
 }
 

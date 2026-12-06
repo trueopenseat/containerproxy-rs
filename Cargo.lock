@@ -53,6 +53,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "containerproxy-docker"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "containerproxy",
+ "containerproxy-test",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-service",
+]
+
+[[package]]
 name = "containerproxy-test"
 version = "0.1.0"
 dependencies = [

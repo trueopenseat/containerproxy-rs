@@ -5,9 +5,9 @@
 
 pub mod gateway;
 
-use containerproxy::backend::{BackendCapabilities, BoxFuture, ContainerBackend};
+use containerproxy::backend::{BackendCapabilities, BoxFuture, ContainerBackend, StartRequest};
 use containerproxy::error::{Error, Result};
-use containerproxy::model::{Container, ProxySpec};
+use containerproxy::model::Container;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -103,12 +103,10 @@ impl ContainerBackend for TestBackend {
         BackendCapabilities { pause: true }
     }
 
-    fn start<'a>(
-        &'a self,
-        spec: &'a ProxySpec,
-        proxy_id: &'a str,
-    ) -> BoxFuture<'a, Result<Vec<Container>>> {
+    fn start<'a>(&'a self, request: StartRequest<'a>) -> BoxFuture<'a, Result<Vec<Container>>> {
         Box::pin(async move {
+            let spec = request.spec;
+            let proxy_id = request.proxy_id;
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
                 .map_err(|error| Error::Backend(error.to_string()))?;
@@ -144,7 +142,7 @@ impl ContainerBackend for TestBackend {
                 id: format!("{proxy_id}-1"),
                 name: spec.id.clone(),
                 target_uri: Some(format!("http://127.0.0.1:{port}")),
-                runtime_values: Vec::new(),
+                runtime_values: request.runtime_values(),
             }])
         })
     }

@@ -1,0 +1,24 @@
+[package]
+name = "containerproxy-docker"
+description = "The Docker backend of containerproxy: starts an app instance as a container through the Docker Engine API."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+bytes.workspace = true
+containerproxy.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tower-service = "0.3"
+
+[dev-dependencies]
+containerproxy-test.workspace = true
