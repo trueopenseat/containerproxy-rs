@@ -20,7 +20,9 @@ pub mod model;
 pub mod proxy;
 pub mod readiness;
 pub mod registry;
+pub mod store;
 
-pub use engine::{Engine, EngineConfig};
+pub use engine::{Engine, EngineConfig, Recovery};
 pub use error::{Error, Result};
 pub use events::{Event, EventSink, Statistics};
+pub use store::{MemoryStore, StateStore};

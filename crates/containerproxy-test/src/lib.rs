@@ -188,8 +188,11 @@ impl ContainerBackend for TestBackend {
         })
     }
 
-    fn healthy<'a>(&'a self, _proxy_id: &'a str) -> BoxFuture<'a, Result<bool>> {
-        Box::pin(async move { Ok(self.behaviour != Behaviour::Unhealthy) })
+    fn healthy<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(async move {
+            let running = self.lock().running.contains_key(proxy_id);
+            Ok(running && self.behaviour != Behaviour::Unhealthy)
+        })
     }
 
     fn pause<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<()>> {

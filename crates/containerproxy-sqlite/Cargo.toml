@@ -1,0 +1,19 @@
+[package]
+name = "containerproxy-sqlite"
+description = "A SQLite state store for containerproxy: what the engine knows survives a restart of the server."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+publish = false
+
+[dependencies]
+containerproxy.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+containerproxy-test.workspace = true
+tokio.workspace = true

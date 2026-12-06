@@ -53,6 +53,12 @@ pub enum Event {
         spec_id: String,
         reason: String,
     },
+    /// The state store refused to save or forget something. The instance
+    /// itself keeps working; what is lost is the record of it.
+    StoreFailed {
+        what: String,
+        error: String,
+    },
 }
 
 /// Where events go. Implementations must not block for long: they are called
@@ -82,6 +88,7 @@ pub struct Counts {
     pub failed: u64,
     pub shared_started: u64,
     pub shared_stopped: u64,
+    pub store_failed: u64,
 }
 
 /// Counts events. The first sink a server wants.
@@ -116,6 +123,7 @@ impl EventSink for Statistics {
             Event::Failed { .. } => counts.failed += 1,
             Event::SharedStarted { .. } => counts.shared_started += 1,
             Event::SharedStopped { .. } => counts.shared_stopped += 1,
+            Event::StoreFailed { .. } => counts.store_failed += 1,
         }
     }
 }

@@ -18,6 +18,13 @@ of it, and reaches it by the service name. Both talk to the API themselves, so
 every request they make is checked against a fake API server in the tests; no
 container runtime runs in CI, so neither is verified against a real one.
 
+Stage E5 is done. What the engine knows can be kept in a store, so a server
+finds its instances again after a restart: `MemoryStore` by default, and
+`containerproxy-sqlite` for a file. `Engine::recover` asks the backend whether
+each container is still there, adopts what is, forgets what is gone and reports
+what belongs to a definition it no longer knows. A store does not make several
+active servers safe; there is no lease on an instance.
+
 Stage E4 is done. A definition with `slots` shares one container between that
 many users: the container is started without an owner, a user who asks for the
 app is given a free slot, and the slot stays theirs until their instance is
@@ -39,10 +46,13 @@ crates/containerproxy
   src/proxy.rs       forwarding: HTTP, and WebSocket with ping injection
   src/events.rs      what happened, and the counters
   src/audit.rs       the audit log
+  src/store.rs       what the engine keeps between restarts
 crates/containerproxy-docker
   the Docker backend: its own Engine API client, over a Unix socket or TCP
 crates/containerproxy-kubernetes
   the Kubernetes backend: a pod and a service per instance, its own API client
+crates/containerproxy-sqlite
+  a state store in SQLite, so a server finds its instances after a restart
 crates/containerproxy-test
   an in-process backend and gateway, for testing servers built on the engine
 ```

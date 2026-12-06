@@ -9,7 +9,7 @@ before the next starts.
 | E2 | Reverse proxy: HTTP and WebSocket upgrade into a container, ping injection, one heartbeat per proxied request | tests against an in-process upstream |
 | E3 | Container backends: the Docker Engine API, then Kubernetes | tests against a fake API server; no container runtime in CI |
 | E4 | Sharing: slots in a container started ahead of time, pre-initialisation, pause and resume | tests with the in-process backend |
-| E5 | State: a store trait, memory and SQLite, several nodes | tests |
+| E5 | State: a store trait, memory and SQLite, so a server picks its instances up again | tests |
 | E6 | Observability: events, statistics, Prometheus metrics | tests |
 
 ## Status
@@ -21,7 +21,8 @@ before the next starts.
 | E2 | Done: 6 proxy tests, HTTP and WebSocket |
 | E3 | Done: Docker, 11 tests against a fake daemon; Kubernetes, 15 tests against a fake API server |
 | E4 | Done: slots in a container started ahead of time, pre-initialisation, pause and resume; 11 sharing tests |
-| E5 to E6 | Not started |
+| E5 | Done: memory and SQLite stores, recovery after a restart; 5 recovery tests and 5 SQLite tests |
+| E6 | Not started |
 
 ## What "verified" means here
 
@@ -34,3 +35,8 @@ against a fake API server instead, and the difference is stated in their tests.
 Two things in the Kubernetes backend are therefore compiled but not exercised:
 the TLS settings, because the fake API server speaks plain HTTP, and the
 in-cluster settings, which are read from files the kubelet mounts.
+
+The store of E5 makes one server restartable. It does not make several active
+servers safe: nothing leases an instance to one server, so two servers that
+recover the same state would both serve the same instances. A cluster needs a
+lease on top of the store, which is not written.

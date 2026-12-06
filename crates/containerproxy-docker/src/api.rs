@@ -44,6 +44,8 @@ pub struct CreateResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Inspect {
+    #[serde(rename = "Id", default)]
+    pub id: String,
     #[serde(rename = "State")]
     pub state: InspectState,
     #[serde(rename = "NetworkSettings", default)]

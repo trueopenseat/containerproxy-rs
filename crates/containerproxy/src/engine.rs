@@ -8,6 +8,7 @@ use crate::model::{Container, Proxy, ProxySpec, ProxyStatus, SharedContainer, Sh
 use crate::proxy::{HttpClient, ProxyContext, http_client};
 use crate::readiness::{ProbeClient, Readiness, probe_client, wait_ready};
 use crate::registry::{Record, Registry, SharedRecord};
+use crate::store::{MemoryStore, StateStore};
 use futures_util::future::try_join_all;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +41,20 @@ impl Default for EngineConfig {
     }
 }
 
+/// What `Engine::recover` did with what it found in the store.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Recovery {
+    /// Instances that are running again.
+    pub adopted: Vec<String>,
+    /// Shared containers that are running again.
+    pub adopted_shared: Vec<String>,
+    /// Instances and containers whose container is gone; they were forgotten.
+    pub gone: Vec<String>,
+    /// Instances and containers whose definition is not known any more; they
+    /// were left alone.
+    pub unknown: Vec<String>,
+}
+
 /// Starts, tracks and stops app instances, and hands the proxy what it needs to
 /// route traffic into them.
 #[derive(Clone)]
@@ -59,6 +74,7 @@ struct Inner {
     http: HttpClient,
     ids: AtomicU64,
     failures: Failures,
+    store: Arc<dyn StateStore>,
 }
 
 /// Why an instance that is no longer there did not come up. Kept for a short
@@ -122,6 +138,7 @@ impl Engine {
                 http: http_client(),
                 ids: AtomicU64::new(0),
                 failures: Failures::default(),
+                store: Arc::new(MemoryStore::default()),
             }),
         }
     }
@@ -136,6 +153,18 @@ impl Engine {
         let inner = Arc::get_mut(&mut self.inner).expect("the engine is not shared yet");
         inner.audit = audit;
         self
+    }
+
+    /// Keep what the engine knows in `store`, so that a server can pick its
+    /// instances up again after a restart.
+    pub fn with_store(mut self, store: Arc<dyn StateStore>) -> Self {
+        let inner = Arc::get_mut(&mut self.inner).expect("the engine is not shared yet");
+        inner.store = store;
+        self
+    }
+
+    pub fn store(&self) -> &Arc<dyn StateStore> {
+        &self.inner.store
     }
 
     pub fn config(&self) -> &EngineConfig {
@@ -201,6 +230,7 @@ impl Engine {
             user_id: user_id.to_string(),
             instance: instance.to_string(),
         });
+        self.persist(&id);
         self.audit("start-requested", &id, &spec.id);
 
         let started = id.clone();
@@ -250,10 +280,14 @@ impl Engine {
                     started_at: Instant::now(),
                 })?;
                 let slot_id = self.inner.registry.claim_slot(&container_id, user_id)?;
+                self.persist_shared(&container_id);
                 start_container = true;
                 (container_id, slot_id)
             }
         };
+        // A slot handed out from a container that already exists changes the
+        // container, so it is written again.
+        self.persist_shared(&container_id);
 
         let proxy = Proxy {
             id: proxy_id.clone(),
@@ -279,6 +313,7 @@ impl Engine {
             user_id: user_id.to_string(),
             instance: instance.to_string(),
         });
+        self.persist(&proxy_id);
         self.audit("start-requested", &proxy_id, &spec.id);
 
         if start_container {
@@ -332,6 +367,7 @@ impl Engine {
                 if self.inner.registry.insert_shared(record).is_err() {
                     continue;
                 }
+                self.persist_shared(&container_id);
                 let engine = self.clone();
                 tokio::spawn(async move {
                     engine.run_start_shared(container_id).await;
@@ -358,6 +394,7 @@ impl Engine {
                     spec_id: record.proxy.spec_id.clone(),
                     user_id: record.proxy.user_id.clone(),
                 });
+                self.persist(&proxy_id);
                 self.audit("up", &proxy_id, &record.proxy.spec_id);
             }
             Err(error) => {
@@ -371,6 +408,7 @@ impl Engine {
                 let _ = self.inner.backend.stop(&proxy_id).await;
                 self.inner.registry.remove(&proxy_id);
                 self.inner.heartbeats.forget(&proxy_id);
+                self.forget(&proxy_id);
             }
         }
     }
@@ -456,6 +494,7 @@ impl Engine {
                     record.container.containers = containers;
                     record.container.status = ProxyStatus::Up;
                 });
+                self.persist_shared(&shared_id);
                 self.emit(Event::SharedStarted {
                     container_id: shared_id.clone(),
                     spec_id: record.spec.id.clone(),
@@ -480,6 +519,7 @@ impl Engine {
             Err(error) => {
                 let _ = self.inner.backend.stop(&shared_id).await;
                 self.inner.registry.remove_shared(&shared_id);
+                self.forget_shared(&shared_id);
                 for proxy in self.inner.registry.list() {
                     if proxy
                         .proxy
@@ -498,6 +538,7 @@ impl Engine {
                             .remember(&proxy.proxy.id, error.to_string());
                         self.inner.registry.remove(&proxy.proxy.id);
                         self.inner.heartbeats.forget(&proxy.proxy.id);
+                        self.forget(&proxy.proxy.id);
                     }
                 }
                 self.emit(Event::SharedStopped {
@@ -526,12 +567,112 @@ impl Engine {
             record.proxy.status = ProxyStatus::Up;
         });
         self.inner.heartbeats.touch(proxy_id);
+        self.persist(proxy_id);
         self.emit(Event::Up {
             proxy_id: proxy_id.to_string(),
             spec_id: record.proxy.spec_id.clone(),
             user_id: record.proxy.user_id.clone(),
         });
         self.audit("up", proxy_id, &record.proxy.spec_id);
+    }
+
+    /// Take up again what a previous run of this server left behind.
+    ///
+    /// Every instance in the store is checked against the backend: one whose
+    /// container still answers is adopted, one whose container is gone is
+    /// forgotten, and one whose definition is not in `specs` any more is
+    /// reported and left alone, so that an operator can see it.
+    pub async fn recover(&self, specs: &[ProxySpec]) -> Recovery {
+        let mut report = Recovery::default();
+
+        for mut container in self.inner.store.load_shared().unwrap_or_default() {
+            let alive = self
+                .inner
+                .backend
+                .healthy(&container.id)
+                .await
+                .unwrap_or(false);
+            if !alive {
+                let _ = self.inner.store.remove_shared(&container.id);
+                report.gone.push(container.id);
+                continue;
+            }
+            let Some(spec) = specs.iter().find(|spec| spec.id == container.spec_id) else {
+                report.unknown.push(container.id);
+                continue;
+            };
+            container.status = ProxyStatus::Up;
+            let id = container.id.clone();
+            if self
+                .inner
+                .registry
+                .insert_shared(SharedRecord {
+                    container,
+                    spec: spec.clone(),
+                    started_at: Instant::now(),
+                })
+                .is_ok()
+            {
+                report.adopted_shared.push(id);
+            }
+        }
+
+        for mut proxy in self.inner.store.load().unwrap_or_default() {
+            let Some(spec) = specs.iter().find(|spec| spec.id == proxy.spec_id) else {
+                report.unknown.push(proxy.id);
+                continue;
+            };
+            // An instance in a shared container lives as long as that
+            // container does.
+            let health_id = proxy
+                .shared
+                .as_ref()
+                .map(|shared| shared.container_id.clone())
+                .unwrap_or_else(|| proxy.id.clone());
+            let alive = self
+                .inner
+                .backend
+                .healthy(&health_id)
+                .await
+                .unwrap_or(false);
+            if !alive {
+                let _ = self.inner.store.remove(&proxy.id);
+                report.gone.push(proxy.id);
+                continue;
+            }
+            if let Some(shared) = &proxy.shared {
+                let Some(record) = self.inner.registry.get_shared(&shared.container_id) else {
+                    let _ = self.inner.store.remove(&proxy.id);
+                    report.gone.push(proxy.id);
+                    continue;
+                };
+                let slot = record
+                    .container
+                    .slots
+                    .iter()
+                    .position(|slot| slot.id == shared.slot)
+                    .and_then(|index| record.container.containers.get(index).cloned());
+                if let Some(slot) = slot {
+                    proxy.containers = vec![slot];
+                }
+            }
+            proxy.status = ProxyStatus::Up;
+            let id = proxy.id.clone();
+            if self
+                .inner
+                .registry
+                .insert(Record {
+                    proxy,
+                    spec: spec.clone(),
+                    started_at: Instant::now(),
+                })
+                .is_ok()
+            {
+                self.inner.heartbeats.touch(&id);
+                report.adopted.push(id);
+            }
+        }
+        report
     }
 
     pub fn get(&self, proxy_id: &str) -> Option<Proxy> {
@@ -625,6 +766,7 @@ impl Engine {
         let result = self.inner.backend.stop(proxy_id).await;
         self.inner.registry.remove(proxy_id);
         self.inner.heartbeats.forget(proxy_id);
+        self.forget(proxy_id);
         self.emit(Event::Stopped {
             proxy_id: proxy_id.to_string(),
             spec_id: record.proxy.spec_id.clone(),
@@ -660,11 +802,13 @@ impl Engine {
             reason: reason.to_string(),
         });
         self.audit("stopped", proxy_id, reason);
+        self.forget(proxy_id);
 
         let _ = self
             .inner
             .registry
             .free_slot(&shared.container_id, &shared.slot);
+        self.persist_shared(&shared.container_id);
         let Some(container) = self.inner.registry.get_shared(&shared.container_id) else {
             return Ok(());
         };
@@ -693,6 +837,7 @@ impl Engine {
         });
         let result = self.inner.backend.stop(shared_id).await;
         self.inner.registry.remove_shared(shared_id);
+        self.forget_shared(shared_id);
         self.emit(Event::SharedStopped {
             container_id: shared_id.to_string(),
             spec_id: record.spec.id.clone(),
@@ -875,6 +1020,50 @@ impl Engine {
 
     fn emit(&self, event: Event) {
         self.inner.events.emit(event);
+    }
+
+    /// Write one instance to the store. A store that fails is an event, not a
+    /// reason to stop serving.
+    fn persist(&self, proxy_id: &str) {
+        let Some(record) = self.inner.registry.get(proxy_id) else {
+            return;
+        };
+        if let Err(error) = self.inner.store.save(&record.proxy) {
+            self.emit(Event::StoreFailed {
+                what: format!("instance {proxy_id}"),
+                error: error.to_string(),
+            });
+        }
+    }
+
+    fn forget(&self, proxy_id: &str) {
+        if let Err(error) = self.inner.store.remove(proxy_id) {
+            self.emit(Event::StoreFailed {
+                what: format!("instance {proxy_id}"),
+                error: error.to_string(),
+            });
+        }
+    }
+
+    fn persist_shared(&self, container_id: &str) {
+        let Some(record) = self.inner.registry.get_shared(container_id) else {
+            return;
+        };
+        if let Err(error) = self.inner.store.save_shared(&record.container) {
+            self.emit(Event::StoreFailed {
+                what: format!("container {container_id}"),
+                error: error.to_string(),
+            });
+        }
+    }
+
+    fn forget_shared(&self, container_id: &str) {
+        if let Err(error) = self.inner.store.remove_shared(container_id) {
+            self.emit(Event::StoreFailed {
+                what: format!("container {container_id}"),
+                error: error.to_string(),
+            });
+        }
     }
 
     fn audit(&self, action: &str, proxy_id: &str, detail: &str) {

@@ -69,6 +69,21 @@ impl DockerBackend {
             .lock()
             .unwrap_or_else(|poison| poison.into_inner())
     }
+
+    /// The containers of one instance.
+    ///
+    /// A server that restarted remembers nothing, so the daemon is asked: the
+    /// container of an instance is named after it.
+    async fn resolve(&self, proxy_id: &str) -> Result<Vec<String>> {
+        let known = self.container_ids(proxy_id);
+        if !known.is_empty() {
+            return Ok(known);
+        }
+        Ok(match self.client.inspect(proxy_id).await? {
+            Some(inspect) if !inspect.id.is_empty() => vec![inspect.id],
+            _ => Vec::new(),
+        })
+    }
 }
 
 /// The container ports of a request, one per slot.
@@ -203,7 +218,8 @@ impl ContainerBackend for DockerBackend {
 
     fn stop<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<()>> {
         Box::pin(async move {
-            let ids = self.lock().remove(proxy_id).unwrap_or_default();
+            let ids = self.resolve(proxy_id).await?;
+            self.lock().remove(proxy_id);
             for id in ids {
                 self.client.remove(&id).await?;
             }
@@ -213,7 +229,11 @@ impl ContainerBackend for DockerBackend {
 
     fn healthy<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
-            for id in self.container_ids(proxy_id) {
+            let ids = self.resolve(proxy_id).await?;
+            if ids.is_empty() {
+                return Ok(false);
+            }
+            for id in ids {
                 match self.client.inspect(&id).await? {
                     Some(inspect) if inspect.state.running => {}
                     _ => return Ok(false),
