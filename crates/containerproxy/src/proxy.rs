@@ -1,3 +1,4 @@
+use crate::connections::Connections;
 use crate::error::{Error, Result};
 use crate::heartbeat::{HeartbeatConfig, Heartbeats};
 use bytes::Bytes;
@@ -35,6 +36,8 @@ pub struct ProxyContext {
     pub http: HttpClient,
     pub heartbeats: Arc<Heartbeats>,
     pub heartbeat: HeartbeatConfig,
+    /// What is open into each instance right now.
+    pub connections: Arc<Connections>,
 }
 
 /// Headers that belong to one connection and must not be forwarded.
@@ -105,6 +108,8 @@ pub async fn forward(
     );
     parts.uri = uri;
 
+    // The request counts as one open connection while it is being forwarded.
+    let _connection = context.connections.guard(proxy_id);
     context.heartbeats.touch(proxy_id);
     let response = context
         .http
@@ -183,9 +188,12 @@ async fn tunnel(
         .map_err(|error| Error::Backend(error.to_string()))?;
 
     context.heartbeats.touch(proxy_id);
+    // The tunnel counts as one open connection for as long as it lives.
+    let connection = context.connections.guard(proxy_id);
     let context = context.clone();
     let proxy_id = proxy_id.to_string();
     tokio::spawn(async move {
+        let _connection = connection;
         let Ok(upgraded) = upgrade.await else {
             return;
         };

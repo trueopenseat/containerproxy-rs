@@ -11,6 +11,7 @@
 
 pub mod audit;
 pub mod backend;
+pub mod connections;
 pub mod dispatcher;
 pub mod engine;
 pub mod error;

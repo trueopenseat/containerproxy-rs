@@ -2,6 +2,20 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+/// Which instance serves the next request when several of them may.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LoadBalancing {
+    /// The instance that has been running longest, so that a user stays on
+    /// the one they already have.
+    #[default]
+    Sticky,
+    /// The next instance in turn.
+    RoundRobin,
+    /// The instance with the fewest open connections.
+    LeastConnections,
+}
+
 /// The state of one app instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -138,11 +152,18 @@ pub struct ProxySpec {
     /// than one slot are started ahead.
     #[serde(default)]
     pub pre_initialise: Option<u32>,
-    /// Whether one container serves everybody who uses this app. It is started
-    /// when the server starts, a second one is never started, and it is never
+    /// Whether containers serve everybody who uses this app, instead of one
+    /// per user. They are started when the server starts, and are never
     /// released for being idle or for living too long.
     #[serde(default)]
     pub single: bool,
+    /// How many containers such a definition keeps running. One, when this is
+    /// not set.
+    #[serde(default)]
+    pub replicas: Option<u32>,
+    /// Which instance serves the next request when several of them may.
+    #[serde(default)]
+    pub load_balancing: LoadBalancing,
 }
 
 /// The user id of an instance that belongs to nobody: the one container of a

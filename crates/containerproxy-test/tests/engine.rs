@@ -3,7 +3,7 @@ use containerproxy::dispatcher::OnePerUser;
 use containerproxy::engine::{Engine, EngineConfig};
 use containerproxy::events::Statistics;
 use containerproxy::heartbeat::{HeartbeatConfig, ReleaseStrategy};
-use containerproxy::model::{ProxySpec, ProxyStatus};
+use containerproxy::model::{LoadBalancing, ProxySpec, ProxyStatus};
 use containerproxy::readiness::Readiness;
 use containerproxy_test::{Behaviour, TestBackend};
 use std::sync::Arc;
@@ -468,4 +468,124 @@ async fn a_single_container_that_died_comes_back() {
     assert_ne!(again, first, "a new container took its place");
     assert_eq!(backend.running(), 1);
     assert_eq!(statistics.counts().crashed, 1);
+}
+fn pool(id: &str, replicas: u32, how: LoadBalancing) -> ProxySpec {
+    ProxySpec {
+        id: id.to_string(),
+        container_image: "image".to_string(),
+        single: true,
+        replicas: Some(replicas),
+        load_balancing: how,
+        ..ProxySpec::default()
+    }
+}
+
+/// Start a pool and wait until every container of it answers.
+async fn up_pool(engine: &Engine, definition: &ProxySpec) -> Vec<String> {
+    let started = engine.ensure_singles(std::slice::from_ref(definition));
+    assert_eq!(started as u32, definition.replicas.unwrap_or(1));
+    let mut ids: Vec<String> = engine.list().into_iter().map(|proxy| proxy.id).collect();
+    ids.sort();
+    for id in &ids {
+        engine
+            .wait_for_status(id, ProxyStatus::Up, Duration::from_millis(2000))
+            .await
+            .expect("up");
+    }
+    ids
+}
+
+#[tokio::test]
+async fn a_pool_starts_its_replicas_and_hands_them_out_in_turn() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+    let definition = pool("board", 3, LoadBalancing::RoundRobin);
+
+    let ids = up_pool(&engine, &definition).await;
+    assert_eq!(ids.len(), 3);
+
+    let mut handed = Vec::new();
+    for _ in 0..6 {
+        handed.push(
+            engine
+                .request_start(&definition, "alice", "default")
+                .expect("an instance"),
+        );
+    }
+    let distinct: std::collections::BTreeSet<&String> = handed.iter().collect();
+    assert_eq!(distinct.len(), 3, "every replica is used: {handed:?}");
+    assert_eq!(backend.started().len(), 3, "no fourth container");
+}
+
+#[tokio::test]
+async fn sticky_hands_out_the_same_instance_to_everybody() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+    let definition = pool("board", 3, LoadBalancing::Sticky);
+
+    up_pool(&engine, &definition).await;
+    let first = engine
+        .request_start(&definition, "alice", "default")
+        .expect("an instance");
+    let second = engine
+        .request_start(&definition, "bob", "default")
+        .expect("an instance");
+    assert_eq!(first, second);
+}
+
+#[tokio::test]
+async fn least_connections_hands_out_the_instance_nobody_uses() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+    let definition = pool("board", 2, LoadBalancing::LeastConnections);
+
+    let ids = up_pool(&engine, &definition).await;
+    let busy = engine.connections().guard(&ids[0]);
+    let _also_busy = engine.connections().guard(&ids[0]);
+
+    let picked = engine
+        .request_start(&definition, "alice", "default")
+        .expect("an instance");
+    assert_eq!(picked, ids[1], "the instance with no connection");
+    drop(busy);
+}
+
+#[tokio::test]
+async fn a_pool_starts_again_what_crashed() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+    let definition = pool("board", 2, LoadBalancing::RoundRobin);
+
+    let ids = up_pool(&engine, &definition).await;
+    backend.crash(&ids[0]);
+    assert_eq!(engine.release_crashed().await, 1);
+
+    let alive: Vec<String> = engine.list().into_iter().map(|proxy| proxy.id).collect();
+    assert_eq!(alive.len(), 2, "the pool is full again: {alive:?}");
+    assert!(!alive.contains(&ids[0]));
+}
+
+#[tokio::test]
+async fn the_instances_of_one_user_are_chosen_in_turn() {
+    let backend = Arc::new(TestBackend::new());
+    let dispatcher = Arc::new(OnePerUser {
+        default_max_instances: 5,
+        max_total_instances: None,
+    });
+    let engine = Engine::new(
+        Arc::clone(&backend) as Arc<dyn ContainerBackend>,
+        dispatcher,
+        quick(),
+    );
+
+    let mut definition = spec("demo");
+    definition.load_balancing = LoadBalancing::RoundRobin;
+    engine.start(&definition, "alice", "one").await.expect("up");
+    engine.start(&definition, "alice", "two").await.expect("up");
+
+    let picks: std::collections::BTreeSet<String> = (0..4)
+        .map(|_| engine.select("demo", "alice").expect("an instance"))
+        .collect();
+    assert_eq!(picks.len(), 2, "both instances are used: {picks:?}");
+    assert!(engine.select("demo", "bob").is_none(), "bob has none");
 }

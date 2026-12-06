@@ -1,11 +1,13 @@
 use crate::audit::{AuditEntry, AuditSink, NoAudit};
 use crate::backend::{ContainerBackend, StartRequest};
+use crate::connections::Connections;
 use crate::dispatcher::ProxyDispatcher;
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, NoEvents};
 use crate::heartbeat::{HeartbeatConfig, Heartbeats, ReleaseStrategy};
 use crate::model::{
-    Container, NOBODY, Proxy, ProxySpec, ProxyStatus, SharedContainer, SharedRef, Slot,
+    Container, LoadBalancing, NOBODY, Proxy, ProxySpec, ProxyStatus, SharedContainer, SharedRef,
+    Slot,
 };
 use crate::proxy::{HttpClient, ProxyContext, http_client};
 use crate::readiness::{ProbeClient, Readiness, probe_client, wait_ready};
@@ -77,9 +79,13 @@ struct Inner {
     ids: AtomicU64,
     failures: Failures,
     store: Arc<dyn StateStore>,
-    /// Held while the one container of a definition that serves everybody is
-    /// looked for and started, so that two requests cannot start two.
+    /// Held while the containers of a definition that serves everybody are
+    /// looked for and started, so that two requests cannot start too many.
     singles: std::sync::Mutex<()>,
+    /// What is open into each instance right now.
+    connections: Arc<Connections>,
+    /// Counts the requests that were handed out, so that round robin moves on.
+    turns: AtomicU64,
 }
 
 /// Why an instance that is no longer there did not come up. Kept for a short
@@ -145,6 +151,8 @@ impl Engine {
                 failures: Failures::default(),
                 store: Arc::new(MemoryStore::default()),
                 singles: std::sync::Mutex::new(()),
+                connections: Arc::new(Connections::default()),
+                turns: AtomicU64::new(0),
             }),
         }
     }
@@ -195,7 +203,14 @@ impl Engine {
             http: self.inner.http.clone(),
             heartbeats: Arc::clone(&self.inner.heartbeats),
             heartbeat: self.inner.config.heartbeat,
+            connections: Arc::clone(&self.inner.connections),
         }
+    }
+
+    /// What is open into each instance right now: a request that is being
+    /// forwarded, or a WebSocket tunnel.
+    pub fn connections(&self) -> &Arc<Connections> {
+        &self.inner.connections
     }
 
     /// Ask for an instance and return at once with its id. The instance
@@ -452,26 +467,118 @@ impl Engine {
         Ok(containers)
     }
 
-    /// The instance of a definition that serves everybody from one container,
-    /// when it exists.
-    fn single_record(&self, spec_id: &str) -> Option<Record> {
-        self.inner.registry.list().into_iter().find(|record| {
-            record.spec.id == spec_id && record.spec.single && record.proxy.status.is_alive()
-        })
+    /// Ask for a container of a definition that serves everybody: start what
+    /// the definition wants and does not have, then hand one of them out.
+    fn request_single(&self, spec: &ProxySpec) -> Result<String> {
+        let _guard = self.lock_singles();
+        self.fill_pool(spec);
+        match self.pick(spec, None) {
+            Some(id) => Ok(id),
+            None => self.start_single(spec),
+        }
     }
 
-    /// Ask for the one container of a definition that serves everybody, and
-    /// start it when it does not run.
-    fn request_single(&self, spec: &ProxySpec) -> Result<String> {
-        let _guard = self
+    /// Start the containers an always-on definition wants and does not have.
+    /// Returns how many were started.
+    fn fill_pool(&self, spec: &ProxySpec) -> usize {
+        let wanted = spec.replicas.unwrap_or(1).max(1) as usize;
+        let have = self
             .inner
+            .registry
+            .list()
+            .into_iter()
+            .filter(|record| {
+                record.spec.id == spec.id && record.spec.single && record.proxy.status.is_alive()
+            })
+            .count();
+        let mut started = 0;
+        for _ in have..wanted {
+            if self.start_single(spec).is_ok() {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    fn lock_singles(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.inner
             .singles
             .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        if let Some(record) = self.single_record(&spec.id) {
-            return Ok(record.proxy.id);
+            .unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// The instance that serves the next request of this user for this app,
+    /// when one is running: one of the always-on containers of the app, or one
+    /// of the user's own instances.
+    pub fn select(&self, spec_id: &str, user_id: &str) -> Option<String> {
+        let spec = self
+            .inner
+            .registry
+            .list()
+            .into_iter()
+            .find(|record| record.spec.id == spec_id)
+            .map(|record| record.spec)?;
+        self.pick(&spec, Some(user_id))
+    }
+
+    /// Choose one of the instances that may serve a request, the way the
+    /// definition says. Only an instance that answers is handed out; while
+    /// none does, one that is still starting is, so that a caller can wait
+    /// for it.
+    fn pick(&self, spec: &ProxySpec, user_id: Option<&str>) -> Option<String> {
+        let candidates: Vec<Record> = self
+            .inner
+            .registry
+            .list()
+            .into_iter()
+            .filter(|record| record.spec.id == spec.id && record.proxy.status.is_alive())
+            .filter(|record| {
+                record.spec.single || user_id.is_some_and(|user| record.proxy.user_id == user)
+            })
+            .collect();
+        let answering: Vec<&Record> = candidates
+            .iter()
+            .filter(|record| record.proxy.status.is_routable())
+            .collect();
+        let pool: Vec<&Record> = if answering.is_empty() {
+            candidates.iter().collect()
+        } else {
+            answering
+        };
+        if pool.is_empty() {
+            return None;
         }
-        self.start_single(spec)
+        let turn = self.inner.turns.fetch_add(1, Ordering::Relaxed);
+        match spec.load_balancing {
+            // The one that has been running longest, so that a user stays on
+            // the instance they already have.
+            LoadBalancing::Sticky => pool
+                .iter()
+                .min_by_key(|record| record.started_at)
+                .map(|record| record.proxy.id.clone()),
+            LoadBalancing::RoundRobin => {
+                let mut sorted: Vec<&Record> = pool;
+                sorted.sort_by(|left, right| left.proxy.id.cmp(&right.proxy.id));
+                sorted
+                    .get((turn % sorted.len() as u64) as usize)
+                    .map(|record| record.proxy.id.clone())
+            }
+            LoadBalancing::LeastConnections => {
+                let fewest = pool
+                    .iter()
+                    .map(|record| self.inner.connections.open(&record.proxy.id))
+                    .min()
+                    .unwrap_or(0);
+                let mut quietest: Vec<&Record> = pool
+                    .into_iter()
+                    .filter(|record| self.inner.connections.open(&record.proxy.id) == fewest)
+                    .collect();
+                quietest.sort_by(|left, right| left.proxy.id.cmp(&right.proxy.id));
+                quietest
+                    .get((turn % quietest.len() as u64) as usize)
+                    .map(|record| record.proxy.id.clone())
+            }
+        }
     }
 
     /// Start the one container of a definition that serves everybody. It
@@ -511,22 +618,13 @@ impl Engine {
         Ok(started)
     }
 
-    /// Start the definitions that serve everybody from one container, when
+    /// Start the containers of the definitions that serve everybody, when
     /// they do not run yet. Returns how many were started.
     pub fn ensure_singles(&self, specs: &[ProxySpec]) -> usize {
         let mut started = 0;
         for spec in specs.iter().filter(|spec| spec.single) {
-            let _guard = self
-                .inner
-                .singles
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
-            if self.single_record(&spec.id).is_some() {
-                continue;
-            }
-            if self.start_single(spec).is_ok() {
-                started += 1;
-            }
+            let _guard = self.lock_singles();
+            started += self.fill_pool(spec);
         }
         started
     }
@@ -865,6 +963,7 @@ impl Engine {
         let result = self.inner.backend.stop(proxy_id).await;
         self.inner.registry.remove(proxy_id);
         self.inner.heartbeats.forget(proxy_id);
+        self.inner.connections.forget(proxy_id);
         self.forget(proxy_id);
         self.emit(Event::Stopped {
             proxy_id: proxy_id.to_string(),
@@ -936,6 +1035,7 @@ impl Engine {
         });
         let result = self.inner.backend.stop(shared_id).await;
         self.inner.registry.remove_shared(shared_id);
+        self.inner.connections.forget(shared_id);
         self.forget_shared(shared_id);
         self.emit(Event::SharedStopped {
             container_id: shared_id.to_string(),
@@ -968,9 +1068,10 @@ impl Engine {
             self.report_crash(&record.proxy.id, &record.proxy.spec_id);
             let _ = self.stop(&record.proxy.id, "crashed").await;
             if record.spec.single {
-                // The one container that serves everybody comes back by
-                // itself, so that the application is there again.
-                let _ = self.start_single(&record.spec);
+                // The containers that serve everybody come back by themselves,
+                // so that the application is there again.
+                let _guard = self.lock_singles();
+                self.fill_pool(&record.spec);
             }
             crashed += 1;
         }
