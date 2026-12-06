@@ -41,6 +41,23 @@ pub enum Event {
         spec_id: String,
         error: String,
     },
+    /// An instance that was up is gone although nobody stopped it.
+    Crashed {
+        proxy_id: String,
+        spec_id: String,
+    },
+    /// A container that serves several users is gone although nobody stopped
+    /// it.
+    SharedCrashed {
+        container_id: String,
+        spec_id: String,
+    },
+    /// A container whose definition is not in the configuration any more was
+    /// stopped on request.
+    UnknownStopped {
+        id: String,
+        spec_id: String,
+    },
     /// A container that serves several users is up.
     SharedStarted {
         container_id: String,
@@ -89,6 +106,9 @@ pub struct Counts {
     pub shared_started: u64,
     pub shared_stopped: u64,
     pub store_failed: u64,
+    pub crashed: u64,
+    pub shared_crashed: u64,
+    pub unknown_stopped: u64,
 }
 
 /// Several sinks at once: what a server that both counts events and keeps the
@@ -126,7 +146,7 @@ impl EventSink for EventSinks {
 
 impl Counts {
     /// Every counter with the name it is exposed under.
-    pub fn entries(&self) -> [(&'static str, u64); 11] {
+    pub fn entries(&self) -> [(&'static str, u64); 14] {
         [
             ("start-requested", self.start_requested),
             ("up", self.up),
@@ -139,6 +159,9 @@ impl Counts {
             ("shared-started", self.shared_started),
             ("shared-stopped", self.shared_stopped),
             ("store-failed", self.store_failed),
+            ("crashed", self.crashed),
+            ("shared-crashed", self.shared_crashed),
+            ("unknown-stopped", self.unknown_stopped),
         ]
     }
 }
@@ -176,6 +199,9 @@ impl EventSink for Statistics {
             Event::SharedStarted { .. } => counts.shared_started += 1,
             Event::SharedStopped { .. } => counts.shared_stopped += 1,
             Event::StoreFailed { .. } => counts.store_failed += 1,
+            Event::Crashed { .. } => counts.crashed += 1,
+            Event::SharedCrashed { .. } => counts.shared_crashed += 1,
+            Event::UnknownStopped { .. } => counts.unknown_stopped += 1,
         }
     }
 }

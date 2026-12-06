@@ -847,6 +847,116 @@ impl Engine {
         result
     }
 
+    /// Look for instances whose container is gone although the engine still
+    /// holds them, and release them. Returns how many were found.
+    ///
+    /// Only a backend that answers "gone" counts as a crash. A runtime that
+    /// cannot be reached is left alone, so that a short outage does not stop
+    /// every application. An instance that is not up, or that is paused, is
+    /// not asked about at all.
+    pub async fn release_crashed(&self) -> usize {
+        let mut crashed = 0;
+        for record in self.inner.registry.list() {
+            if record.proxy.status != ProxyStatus::Up || record.proxy.shared.is_some() {
+                continue;
+            }
+            if !matches!(
+                self.inner.backend.healthy(&record.proxy.id).await,
+                Ok(false)
+            ) {
+                continue;
+            }
+            self.report_crash(&record.proxy.id, &record.proxy.spec_id);
+            let _ = self.stop(&record.proxy.id, "crashed").await;
+            crashed += 1;
+        }
+        for record in self.inner.registry.list_shared() {
+            if record.container.status != ProxyStatus::Up {
+                continue;
+            }
+            if !matches!(
+                self.inner.backend.healthy(&record.container.id).await,
+                Ok(false)
+            ) {
+                continue;
+            }
+            self.emit(Event::SharedCrashed {
+                container_id: record.container.id.clone(),
+                spec_id: record.spec.id.clone(),
+            });
+            self.audit("shared-crashed", &record.container.id, &record.spec.id);
+            for proxy in self.inner.registry.list() {
+                if proxy
+                    .proxy
+                    .shared
+                    .as_ref()
+                    .is_some_and(|shared| shared.container_id == record.container.id)
+                {
+                    self.report_crash(&proxy.proxy.id, &proxy.proxy.spec_id);
+                    let _ = self.stop(&proxy.proxy.id, "crashed").await;
+                }
+            }
+            let _ = self.stop_shared(&record.container.id, "crashed").await;
+            crashed += 1;
+        }
+        crashed
+    }
+
+    fn report_crash(&self, proxy_id: &str, spec_id: &str) {
+        self.emit(Event::Crashed {
+            proxy_id: proxy_id.to_string(),
+            spec_id: spec_id.to_string(),
+        });
+        self.audit("crashed", proxy_id, spec_id);
+        self.inner
+            .failures
+            .remember(proxy_id, "the container is gone".to_string());
+    }
+
+    /// Stop a container that a previous run left behind and whose definition
+    /// is not in the configuration any more.
+    ///
+    /// Recovery leaves such a container alone and reports it, because the
+    /// engine no longer knows what it is; this is how it is removed. The
+    /// record is kept when the runtime refuses, so that the attempt can be
+    /// made again.
+    pub async fn stop_unknown(&self, id: &str) -> Result<()> {
+        if self.inner.registry.contains(id) || self.inner.registry.get_shared(id).is_some() {
+            return Err(Error::NotOrphan(id.to_string()));
+        }
+        let proxies = self.inner.store.load().unwrap_or_default();
+        let containers = self.inner.store.load_shared().unwrap_or_default();
+        let shared = containers.iter().find(|container| container.id == id);
+        let proxy = proxies.iter().find(|proxy| proxy.id == id);
+        let Some(spec_id) = shared
+            .map(|container| container.spec_id.clone())
+            .or_else(|| proxy.map(|proxy| proxy.spec_id.clone()))
+        else {
+            return Err(Error::UnknownProxy(id.to_string()));
+        };
+        self.inner.backend.stop(id).await?;
+        if shared.is_some() {
+            // The instances that lived in it are gone with it.
+            for proxy in proxies.iter().filter(|proxy| {
+                proxy
+                    .shared
+                    .as_ref()
+                    .is_some_and(|reference| reference.container_id == id)
+            }) {
+                self.forget(&proxy.id);
+            }
+            self.forget_shared(id);
+        } else {
+            self.forget(id);
+        }
+        self.emit(Event::UnknownStopped {
+            id: id.to_string(),
+            spec_id,
+        });
+        self.audit("unknown-stopped", id, "stopped on request");
+        Ok(())
+    }
+
     pub async fn pause(&self, proxy_id: &str) -> Result<()> {
         if !self.inner.backend.capabilities().pause {
             return Err(Error::Unsupported("pause"));
@@ -984,6 +1094,7 @@ impl Engine {
             loop {
                 tokio::select! {
                     _ = idle.tick() => {
+                        engine.release_crashed().await;
                         engine.release_idle().await;
                     }
                     _ = lifetime.tick() => {

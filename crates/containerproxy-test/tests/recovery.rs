@@ -166,3 +166,70 @@ async fn stopping_an_adopted_instance_removes_it_from_the_store() {
     assert!(store.load().expect("loaded").is_empty());
     assert_eq!(backend.running(), 0);
 }
+
+#[tokio::test]
+async fn a_container_of_an_unknown_definition_can_be_stopped() {
+    let backend = Arc::new(TestBackend::new());
+    let store = Arc::new(MemoryStore::new());
+
+    let first = engine(backend.clone(), store.clone());
+    let proxy = first.start(&spec(), "alice", "default").await.expect("up");
+    drop(first);
+
+    let second = engine(backend.clone(), store.clone());
+    let report = second.recover(&[]).await;
+    assert_eq!(report.unknown, vec![proxy.id.clone()]);
+
+    second.stop_unknown(&proxy.id).await.expect("stopped");
+    assert!(
+        store.load().expect("loaded").is_empty(),
+        "the record is forgotten"
+    );
+    assert_eq!(backend.running(), 0, "and the container is gone");
+
+    assert!(
+        second.stop_unknown(&proxy.id).await.is_err(),
+        "there is nothing left to stop"
+    );
+}
+
+#[tokio::test]
+async fn an_instance_this_server_knows_is_not_an_unknown_one() {
+    let backend = Arc::new(TestBackend::new());
+    let store = Arc::new(MemoryStore::new());
+    let engine = engine(backend.clone(), store.clone());
+    let proxy = engine.start(&spec(), "alice", "default").await.expect("up");
+
+    let error = engine.stop_unknown(&proxy.id).await.expect_err("refused");
+    assert_eq!(
+        error,
+        containerproxy::error::Error::NotOrphan(proxy.id.clone())
+    );
+    assert!(engine.get(&proxy.id).is_some(), "and it keeps running");
+}
+
+#[tokio::test]
+async fn stopping_an_unknown_shared_container_forgets_its_slots_too() {
+    let backend = Arc::new(TestBackend::new());
+    let store = Arc::new(MemoryStore::new());
+
+    let first = engine(backend.clone(), store.clone());
+    let alice = first
+        .start(&shared_spec(), "alice", "default")
+        .await
+        .expect("up");
+    first
+        .start(&shared_spec(), "bob", "default")
+        .await
+        .expect("up");
+    let container_id = alice.shared.clone().expect("a slot").container_id;
+    drop(first);
+
+    let second = engine(backend.clone(), store.clone());
+    second.recover(&[]).await;
+    second.stop_unknown(&container_id).await.expect("stopped");
+
+    assert!(store.load().expect("loaded").is_empty());
+    assert!(store.load_shared().expect("loaded").is_empty());
+    assert_eq!(backend.running(), 0);
+}

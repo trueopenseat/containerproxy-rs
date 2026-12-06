@@ -258,3 +258,115 @@ async fn the_maintenance_task_releases_an_idle_instance() {
     assert!(engine.get(&proxy.id).is_none(), "the task released it");
     maintenance.abort();
 }
+
+#[tokio::test]
+async fn an_instance_whose_container_died_is_released_and_counted() {
+    let backend = Arc::new(TestBackend::new());
+    let statistics = Arc::new(Statistics::default());
+    let engine = engine(Arc::clone(&backend), quick()).with_events(statistics.clone());
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    assert_eq!(
+        engine.release_crashed().await,
+        0,
+        "a healthy instance stays"
+    );
+
+    backend.crash(&proxy.id);
+    assert_eq!(engine.release_crashed().await, 1);
+    assert!(engine.get(&proxy.id).is_none());
+    assert_eq!(backend.running(), 0);
+
+    let counts = statistics.counts();
+    assert_eq!(counts.crashed, 1);
+    assert_eq!(counts.stopped, 1);
+}
+
+#[tokio::test]
+async fn a_runtime_that_cannot_be_reached_is_not_a_crash() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    backend.set_unreachable(true);
+    assert_eq!(
+        engine.release_crashed().await,
+        0,
+        "a question the runtime does not answer is not a crash"
+    );
+    assert!(engine.get(&proxy.id).is_some());
+
+    backend.set_unreachable(false);
+    backend.crash(&proxy.id);
+    assert_eq!(engine.release_crashed().await, 1);
+}
+
+#[tokio::test]
+async fn a_paused_instance_is_left_alone() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    engine.pause(&proxy.id).await.expect("paused");
+    backend.crash(&proxy.id);
+
+    assert_eq!(engine.release_crashed().await, 0);
+    assert!(engine.get(&proxy.id).is_some());
+}
+
+#[tokio::test]
+async fn a_shared_container_that_died_takes_its_slots_with_it() {
+    let backend = Arc::new(TestBackend::new());
+    let statistics = Arc::new(Statistics::default());
+    let engine = engine(Arc::clone(&backend), quick()).with_events(statistics.clone());
+
+    let mut definition = spec("demo");
+    definition.slots = Some(2);
+    let alice = engine
+        .start(&definition, "alice", "default")
+        .await
+        .expect("up");
+    engine
+        .start(&definition, "bob", "default")
+        .await
+        .expect("up");
+    let container_id = alice.shared.clone().expect("a slot").container_id;
+
+    backend.crash(&container_id);
+    assert_eq!(engine.release_crashed().await, 1);
+    assert!(engine.list().is_empty());
+    assert!(engine.shared().is_empty());
+
+    let counts = statistics.counts();
+    assert_eq!(counts.shared_crashed, 1);
+    assert_eq!(counts.crashed, 2);
+}
+
+#[tokio::test]
+async fn the_maintenance_task_releases_an_instance_that_died() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(20), Duration::from_secs(60));
+    config.max_lifetime_check_interval = Duration::from_millis(10_000);
+    let engine = engine(Arc::clone(&backend), config);
+    let maintenance = engine.spawn_maintenance();
+
+    let proxy = engine
+        .start(&spec("demo"), "alice", "default")
+        .await
+        .expect("up");
+    backend.crash(&proxy.id);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(engine.get(&proxy.id).is_none(), "the task released it");
+    maintenance.abort();
+}

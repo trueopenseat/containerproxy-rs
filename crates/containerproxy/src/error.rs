@@ -13,6 +13,9 @@ pub enum Error {
     NotReady(String),
     /// The backend does not offer this capability.
     Unsupported(&'static str),
+    /// The id is not a container of a definition that is gone, so it cannot be
+    /// stopped as one.
+    NotOrphan(String),
 }
 
 impl fmt::Display for Error {
@@ -23,6 +26,9 @@ impl fmt::Display for Error {
             Self::UnknownProxy(id) => write!(f, "no app instance with id {id}"),
             Self::NotReady(what) => write!(f, "container did not become ready: {what}"),
             Self::Unsupported(what) => write!(f, "the backend does not support {what}"),
+            Self::NotOrphan(id) => {
+                write!(f, "{id} is not a container of a removed definition")
+            }
         }
     }
 }

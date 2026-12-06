@@ -7,7 +7,7 @@ pub mod gateway;
 
 use containerproxy::backend::{BackendCapabilities, BoxFuture, ContainerBackend, StartRequest};
 use containerproxy::error::{Error, Result};
-use containerproxy::model::Container;
+use containerproxy::model::{Container, RuntimeValue, RuntimeValueKind};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -30,6 +30,7 @@ struct Running {
     shutdowns: Vec<oneshot::Sender<()>>,
     ports: Vec<u16>,
     paused: Arc<AtomicBool>,
+    values: Vec<RuntimeValue>,
     _listeners: Vec<TcpListener>,
 }
 
@@ -44,6 +45,9 @@ struct State {
 pub struct TestBackend {
     behaviour: Behaviour,
     state: Mutex<State>,
+    /// Whether the runtime answers nothing at all, as one that is briefly
+    /// unreachable does.
+    unreachable: AtomicBool,
 }
 
 impl Default for TestBackend {
@@ -61,6 +65,7 @@ impl TestBackend {
         Self {
             behaviour,
             state: Mutex::new(State::default()),
+            unreachable: AtomicBool::new(false),
         }
     }
 
@@ -91,6 +96,36 @@ impl TestBackend {
             .running
             .get(proxy_id)
             .map(|running| running.ports.clone())
+            .unwrap_or_default()
+    }
+
+    /// Make the runtime answer nothing, or answer again. A backend that
+    /// cannot say whether a container is there is not a backend that says it
+    /// is gone.
+    pub fn set_unreachable(&self, unreachable: bool) {
+        self.unreachable.store(unreachable, Ordering::SeqCst);
+    }
+
+    /// Take the instance's containers away as a runtime that lost them
+    /// would: the engine still holds the instance, and the backend reports it
+    /// as gone.
+    pub fn crash(&self, proxy_id: &str) {
+        self.lock().running.remove(proxy_id);
+    }
+
+    /// The environment variables the instance's containers were started with.
+    pub fn environment(&self, proxy_id: &str) -> Vec<(String, String)> {
+        self.lock()
+            .running
+            .get(proxy_id)
+            .map(|running| {
+                running
+                    .values
+                    .iter()
+                    .filter(|value| value.kind == RuntimeValueKind::Env)
+                    .map(|value| (value.key.clone(), value.value.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -168,6 +203,7 @@ impl ContainerBackend for TestBackend {
                     shutdowns,
                     ports,
                     paused,
+                    values: runtime_values.clone(),
                     _listeners: listeners,
                 },
             );
@@ -190,6 +226,9 @@ impl ContainerBackend for TestBackend {
 
     fn healthy<'a>(&'a self, proxy_id: &'a str) -> BoxFuture<'a, Result<bool>> {
         Box::pin(async move {
+            if self.unreachable.load(Ordering::SeqCst) {
+                return Err(Error::Backend("the runtime is unreachable".to_string()));
+            }
             let running = self.lock().running.contains_key(proxy_id);
             Ok(running && self.behaviour != Behaviour::Unhealthy)
         })
