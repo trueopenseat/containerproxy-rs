@@ -91,6 +91,58 @@ pub struct Counts {
     pub store_failed: u64,
 }
 
+/// Several sinks at once: what a server that both counts events and keeps the
+/// last ones uses.
+#[derive(Clone, Default)]
+pub struct EventSinks {
+    sinks: Vec<std::sync::Arc<dyn EventSink>>,
+}
+
+impl EventSinks {
+    pub fn new(sinks: Vec<std::sync::Arc<dyn EventSink>>) -> Self {
+        Self { sinks }
+    }
+
+    pub fn push(&mut self, sink: std::sync::Arc<dyn EventSink>) {
+        self.sinks.push(sink);
+    }
+
+    pub fn len(&self) -> usize {
+        self.sinks.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.sinks.is_empty()
+    }
+}
+
+impl EventSink for EventSinks {
+    fn emit(&self, event: Event) {
+        for sink in &self.sinks {
+            sink.emit(event.clone());
+        }
+    }
+}
+
+impl Counts {
+    /// Every counter with the name it is exposed under.
+    pub fn entries(&self) -> [(&'static str, u64); 11] {
+        [
+            ("start-requested", self.start_requested),
+            ("up", self.up),
+            ("stop-requested", self.stop_requested),
+            ("stopped", self.stopped),
+            ("paused", self.paused),
+            ("resumed", self.resumed),
+            ("released", self.released),
+            ("failed", self.failed),
+            ("shared-started", self.shared_started),
+            ("shared-stopped", self.shared_stopped),
+            ("store-failed", self.store_failed),
+        ]
+    }
+}
+
 /// Counts events. The first sink a server wants.
 #[derive(Debug, Default)]
 pub struct Statistics {

@@ -22,7 +22,7 @@ before the next starts.
 | E3 | Done: Docker, 11 tests against a fake daemon; Kubernetes, 15 tests against a fake API server |
 | E4 | Done: slots in a container started ahead of time, pre-initialisation, pause and resume; 11 sharing tests |
 | E5 | Done: memory and SQLite stores, recovery after a restart; 5 recovery tests and 5 SQLite tests |
-| E6 | Not started |
+| E6 | Done: counters, the last events, and Prometheus text; 2 unit tests and 3 observability tests |
 
 ## What "verified" means here
 

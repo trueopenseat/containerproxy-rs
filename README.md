@@ -18,6 +18,10 @@ of it, and reaches it by the service name. Both talk to the API themselves, so
 every request they make is checked against a fake API server in the tests; no
 container runtime runs in CI, so neither is verified against a real one.
 
+Stage E6 is done. `Statistics` counts every event, `RecentEvents` keeps the
+last ones for an admin page, and `metrics::prometheus` renders what is running
+right now as Prometheus text. `EventSinks` feeds several sinks at once.
+
 Stage E5 is done. What the engine knows can be kept in a store, so a server
 finds its instances again after a restart: `MemoryStore` by default, and
 `containerproxy-sqlite` for a file. `Engine::recover` asks the backend whether
@@ -47,6 +51,7 @@ crates/containerproxy
   src/events.rs      what happened, and the counters
   src/audit.rs       the audit log
   src/store.rs       what the engine keeps between restarts
+  src/metrics.rs     Prometheus text, and the last events
 crates/containerproxy-docker
   the Docker backend: its own Engine API client, over a Unix socket or TCP
 crates/containerproxy-kubernetes

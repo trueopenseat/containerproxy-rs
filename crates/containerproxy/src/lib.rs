@@ -5,9 +5,9 @@
 //! endorsed by, or derived from OpenAnalytics' ContainerProxy; no code of that
 //! project is included. See the NOTICE file.
 //!
-//! Status: stages E0 to E4 of `STAGES.md`. The lifecycle, the reverse proxy and
-//! containers shared between users work; the container backends are separate
-//! crates.
+//! Status: stages E0 to E6 of `STAGES.md`. The lifecycle, the reverse proxy,
+//! containers shared between users, a state store and metrics work; the
+//! container backends are separate crates.
 
 pub mod audit;
 pub mod backend;
@@ -16,6 +16,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod heartbeat;
+pub mod metrics;
 pub mod model;
 pub mod proxy;
 pub mod readiness;
@@ -25,4 +26,5 @@ pub mod store;
 pub use engine::{Engine, EngineConfig, Recovery};
 pub use error::{Error, Result};
 pub use events::{Event, EventSink, Statistics};
+pub use metrics::{RecentEvents, Snapshot, prometheus};
 pub use store::{MemoryStore, StateStore};
