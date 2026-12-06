@@ -70,6 +70,17 @@ pub struct PortMap {
     pub host_port: String,
 }
 
+/// The body of `GET /version`, of which the API version matters here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct VersionResponse {
+    /// The newest version of the API the daemon serves, such as `1.51`.
+    #[serde(rename = "ApiVersion", default)]
+    pub api_version: Option<String>,
+    /// The oldest version the daemon still serves.
+    #[serde(rename = "MinAPIVersion", default)]
+    pub min_api_version: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ErrorResponse {
     #[serde(rename = "message")]

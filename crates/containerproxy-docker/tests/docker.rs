@@ -33,6 +33,10 @@ struct Daemon {
     refuse_create: Mutex<bool>,
     /// How many ports the container publishes, one per slot.
     slots: Mutex<u32>,
+    /// The version of the API the daemon says it serves.
+    api_version: Mutex<String>,
+    /// Whether the daemon answers `/version` at all.
+    answers_version: Mutex<bool>,
 }
 
 fn json(status: StatusCode, body: &str) -> Response<Full<Bytes>> {
@@ -75,11 +79,22 @@ async fn handle(
     });
 
     let response = match (method.as_str(), full.as_str()) {
-        ("GET", "/v1.43/_ping") => Response::builder()
+        ("GET", "/version") => {
+            if *state.answers_version.lock().expect("lock") {
+                let api = state.api_version.lock().expect("lock").clone();
+                json(
+                    StatusCode::OK,
+                    &format!(r#"{{"ApiVersion":"{api}","MinAPIVersion":"1.24"}}"#),
+                )
+            } else {
+                json(StatusCode::NOT_FOUND, r#"{"message":"page not found"}"#)
+            }
+        }
+        ("GET", request) if request.ends_with("/_ping") => Response::builder()
             .status(StatusCode::OK)
             .body(Full::new(Bytes::from_static(b"OK")))
             .expect("response"),
-        ("POST", request) if request.starts_with("/v1.43/containers/create") => {
+        ("POST", request) if request.contains("/containers/create") => {
             if *state.refuse_create.lock().expect("lock") {
                 json(StatusCode::CONFLICT, r#"{"message":"no such image"}"#)
             } else {
@@ -130,6 +145,8 @@ async fn fake_daemon() -> (String, Arc<Daemon>, oneshot::Sender<()>) {
         published_port: Mutex::new("32768".to_string()),
         refuse_create: Mutex::new(false),
         slots: Mutex::new(1),
+        api_version: Mutex::new("1.43".to_string()),
+        answers_version: Mutex::new(true),
     });
     let (stop, mut stopped) = oneshot::channel();
     let state = Arc::clone(&daemon);
@@ -152,6 +169,18 @@ async fn fake_daemon() -> (String, Arc<Daemon>, oneshot::Sender<()>) {
         }
     });
     (format!("http://{addr}"), daemon, stop)
+}
+
+/// The calls of the API, without the question which version it serves.
+fn api_calls(daemon: &Daemon) -> Vec<Call> {
+    daemon
+        .calls
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|call| call.path != "/version")
+        .cloned()
+        .collect()
 }
 
 fn backend(url: &str) -> DockerBackend {
@@ -192,7 +221,7 @@ async fn starting_an_instance_creates_starts_and_inspects_a_container() {
     );
     assert_eq!(backend.container_ids("p1"), vec!["cid-1".to_string()]);
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     assert_eq!(calls.len(), 3);
     assert_eq!(calls[0].method, "POST");
     assert_eq!(calls[0].path, "/v1.43/containers/create?name=p1");
@@ -235,7 +264,7 @@ async fn a_named_host_port_is_published_as_given() {
         .await
         .expect("started");
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     assert!(
         calls[0].body.contains(r#""HostPort":"8080""#),
         "{}",
@@ -256,7 +285,7 @@ async fn stopping_an_instance_removes_its_container() {
     backend.stop("p1").await.expect("stopped");
     assert!(backend.container_ids("p1").is_empty());
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     let last = calls.last().expect("a call");
     assert_eq!(last.method, "DELETE");
     assert_eq!(last.path, "/v1.43/containers/cid-1?force=true&v=true");
@@ -290,9 +319,53 @@ async fn pausing_and_resuming_reach_the_daemon() {
     backend.pause("p1").await.expect("paused");
     backend.resume("p1").await.expect("resumed");
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     assert_eq!(calls[3].path, "/v1.43/containers/cid-1/pause");
     assert_eq!(calls[4].path, "/v1.43/containers/cid-1/unpause");
+}
+
+#[tokio::test]
+async fn the_version_the_daemon_serves_is_used() {
+    let (url, daemon, _stop) = fake_daemon().await;
+    *daemon.api_version.lock().expect("lock") = "1.51".to_string();
+    let backend = backend(&url);
+    let spec = spec();
+
+    backend
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
+        .await
+        .expect("started");
+    backend.healthy("p1").await.expect("healthy");
+
+    let calls = api_calls(&daemon);
+    assert_eq!(calls[0].path, "/v1.51/containers/create?name=p1");
+    assert_eq!(calls[1].path, "/v1.51/containers/cid-1/start");
+    assert_eq!(calls[2].path, "/v1.51/containers/cid-1/json");
+    assert_eq!(calls[3].path, "/v1.51/containers/cid-1/json");
+    let asked = daemon
+        .calls
+        .lock()
+        .expect("lock")
+        .iter()
+        .filter(|call| call.path == "/version")
+        .count();
+    assert_eq!(asked, 1, "the daemon is asked once");
+}
+
+#[tokio::test]
+async fn a_daemon_that_does_not_answer_version_gets_the_configured_one() {
+    let (url, daemon, _stop) = fake_daemon().await;
+    *daemon.answers_version.lock().expect("lock") = false;
+    let backend = backend(&url);
+    let spec = spec();
+
+    backend
+        .start(StartRequest::private(&spec, "p1", "alice", "default"))
+        .await
+        .expect("started");
+
+    let calls = api_calls(&daemon);
+    assert_eq!(calls[0].path, "/v1.43/containers/create?name=p1");
 }
 
 #[tokio::test]
@@ -355,7 +428,7 @@ async fn the_engine_removes_a_container_that_never_answers() {
     assert!(result.is_err());
     assert!(engine.list().is_empty());
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     assert!(
         calls
             .iter()
@@ -393,7 +466,7 @@ async fn a_shared_container_publishes_one_port_per_slot() {
         "one container serves every slot"
     );
 
-    let calls = daemon.calls.lock().expect("lock").clone();
+    let calls = api_calls(&daemon);
     let create = &calls[0].body;
     for port in [3838, 3839, 3840] {
         assert!(

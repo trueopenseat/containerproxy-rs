@@ -22,7 +22,9 @@ use std::sync::Mutex;
 #[derive(Debug, Clone)]
 pub struct DockerConfig {
     pub host: DockerHost,
-    /// The API version prefix, for example `v1.43`.
+    /// The API version prefix to use when the daemon does not answer
+    /// `/version`, for example `v1.43`. A daemon that answers is asked which
+    /// version it serves, and that one is used.
     pub api_version: String,
     /// The host the proxy connects to for published ports.
     pub published_host: String,

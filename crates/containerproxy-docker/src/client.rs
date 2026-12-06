@@ -1,4 +1,4 @@
-use crate::api::{CreateRequest, CreateResponse, ErrorResponse, Inspect};
+use crate::api::{CreateRequest, CreateResponse, ErrorResponse, Inspect, VersionResponse};
 use bytes::Bytes;
 use containerproxy::error::{Error, Result};
 use http::{Method, Request, StatusCode, Uri};
@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpStream, UnixStream};
+use tokio::sync::OnceCell;
 
 /// Where the Docker daemon listens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,11 +181,18 @@ impl tower_service::Service<Uri> for Connector {
 }
 
 /// A small client for the parts of the Docker Engine API the backend uses.
+///
+/// Which version of the API the paths carry is asked of the daemon once, on
+/// the first request: a daemon refuses a version it no longer serves, and the
+/// newest version it serves is the one this client speaks. A daemon that
+/// does not answer `/version` gets the version of the configuration.
 #[derive(Clone)]
 pub struct DockerClient {
     http: Client<Connector, Full<Bytes>>,
     base: String,
-    version: String,
+    /// The version to use when the daemon does not say which it serves.
+    configured: String,
+    version: Arc<OnceCell<String>>,
 }
 
 impl DockerClient {
@@ -201,14 +209,55 @@ impl DockerClient {
         Self {
             http: Client::builder(hyper_util::rt::TokioExecutor::new()).build(connector),
             base,
-            version: api_version.to_string(),
+            configured: api_version.to_string(),
+            version: Arc::new(OnceCell::new()),
         }
     }
 
-    fn url(&self, path: &str) -> Result<Uri> {
-        format!("{}/{}{path}", self.base, self.version)
+    fn url(&self, version: &str, path: &str) -> Result<Uri> {
+        format!("{}/{version}{path}", self.base)
             .parse()
             .map_err(|_| Error::Backend(format!("{path} is not a Docker API path")))
+    }
+
+    /// The prefix of the paths of the API, asked of the daemon once.
+    async fn version(&self) -> String {
+        if let Some(version) = self.version.get() {
+            return version.clone();
+        }
+        let asked = self.ask_version().await;
+        self.version.get_or_init(|| async { asked }).await.clone()
+    }
+
+    /// Ask the daemon which version of the API it serves.
+    async fn ask_version(&self) -> String {
+        let fallback = self.configured.clone();
+        let Ok((status, bytes)) = self.send_unversioned(Method::GET, "/version").await else {
+            return fallback;
+        };
+        if !status.is_success() {
+            return fallback;
+        }
+        serde_json::from_slice::<VersionResponse>(&bytes)
+            .ok()
+            .and_then(|version| version.api_version)
+            .filter(|version| {
+                !version.is_empty()
+                    && version
+                        .chars()
+                        .all(|character| character.is_ascii_digit() || character == '.')
+            })
+            .map(|version| format!("v{version}"))
+            .unwrap_or(fallback)
+    }
+
+    /// A request to a path that carries no version, which is how `/version`
+    /// itself is asked for.
+    async fn send_unversioned(&self, method: Method, path: &str) -> Result<(StatusCode, Bytes)> {
+        let uri = format!("{}{path}", self.base)
+            .parse()
+            .map_err(|_| Error::Backend(format!("{path} is not a Docker API path")))?;
+        self.request(method, uri, None).await
     }
 
     async fn send(
@@ -217,7 +266,17 @@ impl DockerClient {
         path: &str,
         body: Option<Vec<u8>>,
     ) -> Result<(StatusCode, Bytes)> {
-        let uri = self.url(path)?;
+        let version = self.version().await;
+        let uri = self.url(&version, path)?;
+        self.request(method, uri, body).await
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        uri: Uri,
+        body: Option<Vec<u8>>,
+    ) -> Result<(StatusCode, Bytes)> {
         let request = Request::builder()
             .method(method)
             .uri(uri)
