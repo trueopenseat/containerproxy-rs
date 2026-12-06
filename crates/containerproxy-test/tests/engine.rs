@@ -370,3 +370,102 @@ async fn the_maintenance_task_releases_an_instance_that_died() {
     assert!(engine.get(&proxy.id).is_none(), "the task released it");
     maintenance.abort();
 }
+fn single(id: &str) -> ProxySpec {
+    ProxySpec {
+        id: id.to_string(),
+        container_image: "image".to_string(),
+        single: true,
+        ..ProxySpec::default()
+    }
+}
+
+/// Ask for the one container of a definition that serves everybody, and wait
+/// until it answers.
+async fn up_single(engine: &Engine, id: &str) -> String {
+    let proxy_id = engine
+        .request_start(&single(id), "alice", "default")
+        .expect("an instance");
+    engine
+        .wait_for_status(&proxy_id, ProxyStatus::Up, Duration::from_millis(2000))
+        .await
+        .expect("up");
+    proxy_id
+}
+
+#[tokio::test]
+async fn one_container_serves_everybody() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    assert_eq!(engine.ensure_singles(&[single("board")]), 1);
+    let first = up_single(&engine, "board").await;
+    assert!(engine.is_single(&first));
+    assert_eq!(
+        engine.get(&first).map(|proxy| proxy.user_id),
+        Some(String::new()),
+        "it belongs to nobody"
+    );
+
+    let second = engine
+        .request_start(&single("board"), "bob", "default")
+        .expect("an instance");
+    assert_eq!(second, first, "everybody is sent to the same container");
+    assert_eq!(
+        backend.started().len(),
+        1,
+        "a second container is never started"
+    );
+    assert_eq!(engine.ensure_singles(&[single("board")]), 0);
+    assert_eq!(engine.list().len(), 1);
+}
+
+#[tokio::test]
+async fn a_single_container_is_not_released_for_being_idle() {
+    let backend = Arc::new(TestBackend::new());
+    let mut config = quick();
+    config.heartbeat = HeartbeatConfig::new(Duration::from_millis(10), Duration::from_millis(50));
+    let engine = engine(Arc::clone(&backend), config);
+
+    let id = up_single(&engine, "board").await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(engine.release_idle().await, 0);
+    assert!(engine.get(&id).is_some());
+    assert_eq!(backend.running(), 1);
+}
+
+#[tokio::test]
+async fn a_single_container_is_not_released_for_living_too_long() {
+    let backend = Arc::new(TestBackend::new());
+    let engine = engine(Arc::clone(&backend), quick());
+
+    let mut definition = single("board");
+    definition.max_lifetime = Some(Duration::from_millis(20));
+    let id = engine
+        .request_start(&definition, "alice", "default")
+        .expect("an instance");
+    engine
+        .wait_for_status(&id, ProxyStatus::Up, Duration::from_millis(2000))
+        .await
+        .expect("up");
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    assert_eq!(engine.enforce_max_lifetime().await, 0);
+    assert!(engine.get(&id).is_some());
+}
+
+#[tokio::test]
+async fn a_single_container_that_died_comes_back() {
+    let backend = Arc::new(TestBackend::new());
+    let statistics = Arc::new(Statistics::default());
+    let engine = engine(Arc::clone(&backend), quick()).with_events(statistics.clone());
+
+    let first = up_single(&engine, "board").await;
+    backend.crash(&first);
+    assert_eq!(engine.release_crashed().await, 1);
+    assert!(engine.get(&first).is_none());
+
+    let again = up_single(&engine, "board").await;
+    assert_ne!(again, first, "a new container took its place");
+    assert_eq!(backend.running(), 1);
+    assert_eq!(statistics.counts().crashed, 1);
+}

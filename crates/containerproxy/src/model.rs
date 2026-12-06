@@ -138,7 +138,16 @@ pub struct ProxySpec {
     /// than one slot are started ahead.
     #[serde(default)]
     pub pre_initialise: Option<u32>,
+    /// Whether one container serves everybody who uses this app. It is started
+    /// when the server starts, a second one is never started, and it is never
+    /// released for being idle or for living too long.
+    #[serde(default)]
+    pub single: bool,
 }
+
+/// The user id of an instance that belongs to nobody: the one container of a
+/// definition that serves everybody.
+pub const NOBODY: &str = "";
 
 /// One user slot inside a container that was started ahead of time and is not
 /// owned by a user.

@@ -4,7 +4,9 @@ use crate::dispatcher::ProxyDispatcher;
 use crate::error::{Error, Result};
 use crate::events::{Event, EventSink, NoEvents};
 use crate::heartbeat::{HeartbeatConfig, Heartbeats, ReleaseStrategy};
-use crate::model::{Container, Proxy, ProxySpec, ProxyStatus, SharedContainer, SharedRef, Slot};
+use crate::model::{
+    Container, NOBODY, Proxy, ProxySpec, ProxyStatus, SharedContainer, SharedRef, Slot,
+};
 use crate::proxy::{HttpClient, ProxyContext, http_client};
 use crate::readiness::{ProbeClient, Readiness, probe_client, wait_ready};
 use crate::registry::{Record, Registry, SharedRecord};
@@ -75,6 +77,9 @@ struct Inner {
     ids: AtomicU64,
     failures: Failures,
     store: Arc<dyn StateStore>,
+    /// Held while the one container of a definition that serves everybody is
+    /// looked for and started, so that two requests cannot start two.
+    singles: std::sync::Mutex<()>,
 }
 
 /// Why an instance that is no longer there did not come up. Kept for a short
@@ -139,6 +144,7 @@ impl Engine {
                 ids: AtomicU64::new(0),
                 failures: Failures::default(),
                 store: Arc::new(MemoryStore::default()),
+                singles: std::sync::Mutex::new(()),
             }),
         }
     }
@@ -197,8 +203,13 @@ impl Engine {
     /// uses `wait_for_status`.
     ///
     /// A definition that shares a container between users hands out a slot in
-    /// a shared container instead of starting one.
+    /// a shared container instead of starting one. A definition that serves
+    /// everybody from one container answers with that container, whoever asks
+    /// and however many already use it.
     pub fn request_start(&self, spec: &ProxySpec, user_id: &str, instance: &str) -> Result<String> {
+        if spec.single {
+            return self.request_single(spec);
+        }
         let running_for_user = self.inner.registry.count_for(&spec.id, user_id);
         let running_total = self.inner.registry.count_total();
         self.inner
@@ -439,6 +450,94 @@ impl Engine {
         )
         .await?;
         Ok(containers)
+    }
+
+    /// The instance of a definition that serves everybody from one container,
+    /// when it exists.
+    fn single_record(&self, spec_id: &str) -> Option<Record> {
+        self.inner.registry.list().into_iter().find(|record| {
+            record.spec.id == spec_id && record.spec.single && record.proxy.status.is_alive()
+        })
+    }
+
+    /// Ask for the one container of a definition that serves everybody, and
+    /// start it when it does not run.
+    fn request_single(&self, spec: &ProxySpec) -> Result<String> {
+        let _guard = self
+            .inner
+            .singles
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(record) = self.single_record(&spec.id) {
+            return Ok(record.proxy.id);
+        }
+        self.start_single(spec)
+    }
+
+    /// Start the one container of a definition that serves everybody. It
+    /// belongs to nobody: every user who may use the application is sent to
+    /// it.
+    fn start_single(&self, spec: &ProxySpec) -> Result<String> {
+        let id = self.next_id();
+        let proxy = Proxy {
+            id: id.clone(),
+            spec_id: spec.id.clone(),
+            user_id: NOBODY.to_string(),
+            instance: "single".to_string(),
+            status: ProxyStatus::New,
+            containers: Vec::new(),
+            shared: None,
+        };
+        self.inner.registry.insert(Record {
+            proxy,
+            spec: spec.clone(),
+            started_at: Instant::now(),
+        })?;
+        self.inner.heartbeats.touch(&id);
+        self.emit(Event::StartRequested {
+            proxy_id: id.clone(),
+            spec_id: spec.id.clone(),
+            user_id: NOBODY.to_string(),
+            instance: "single".to_string(),
+        });
+        self.persist(&id);
+        self.audit("start-requested", &id, &spec.id);
+
+        let started = id.clone();
+        let engine = self.clone();
+        tokio::spawn(async move {
+            engine.run_start(id).await;
+        });
+        Ok(started)
+    }
+
+    /// Start the definitions that serve everybody from one container, when
+    /// they do not run yet. Returns how many were started.
+    pub fn ensure_singles(&self, specs: &[ProxySpec]) -> usize {
+        let mut started = 0;
+        for spec in specs.iter().filter(|spec| spec.single) {
+            let _guard = self
+                .inner
+                .singles
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if self.single_record(&spec.id).is_some() {
+                continue;
+            }
+            if self.start_single(spec).is_ok() {
+                started += 1;
+            }
+        }
+        started
+    }
+
+    /// Whether the instance is the one container of a definition that serves
+    /// everybody.
+    pub fn is_single(&self, proxy_id: &str) -> bool {
+        self.inner
+            .registry
+            .get(proxy_id)
+            .is_some_and(|record| record.spec.single)
     }
 
     /// Start a shared container and wait until every slot answers.
@@ -868,6 +967,11 @@ impl Engine {
             }
             self.report_crash(&record.proxy.id, &record.proxy.spec_id);
             let _ = self.stop(&record.proxy.id, "crashed").await;
+            if record.spec.single {
+                // The one container that serves everybody comes back by
+                // itself, so that the application is there again.
+                let _ = self.start_single(&record.spec);
+            }
             crashed += 1;
         }
         for record in self.inner.registry.list_shared() {
@@ -1018,6 +1122,10 @@ impl Engine {
                 self.inner.heartbeats.forget(&id);
                 continue;
             }
+            if self.is_single(&id) {
+                // The one container that serves everybody stays.
+                continue;
+            }
             if self.release(&id, "idle").await.is_ok() {
                 released += 1;
             }
@@ -1031,6 +1139,9 @@ impl Engine {
     pub async fn enforce_max_lifetime(&self) -> usize {
         let mut released = 0;
         for record in self.inner.registry.list() {
+            if record.spec.single {
+                continue;
+            }
             let Some(lifetime) = record.spec.max_lifetime else {
                 continue;
             };
