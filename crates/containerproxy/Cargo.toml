@@ -6,6 +6,9 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 authors.workspace = true
+readme = "../../README.md"
+keywords = ["proxy", "containers", "docker", "kubernetes", "websocket"]
+categories = ["network-programming", "asynchronous"]
 
 [dependencies]
 bytes.workspace = true

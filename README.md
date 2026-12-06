@@ -84,3 +84,12 @@ affiliated with, endorsed by, or a product of OpenAnalytics.
 ## Licence
 
 Apache-2.0. See `LICENSE` and `NOTICE`.
+
+## Publishing
+
+The five crates are prepared for crates.io and nothing is published yet. Publish
+in this order, because each one depends on the ones before it:
+
+1. containerproxy
+2. containerproxy-test
+3. containerproxy-docker, containerproxy-kubernetes and containerproxy-sqlite

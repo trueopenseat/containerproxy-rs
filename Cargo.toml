@@ -10,11 +10,11 @@ repository = "https://github.com/trueopenseat/containerproxy-rs"
 authors = ["trueseat"]
 
 [workspace.dependencies]
-containerproxy = { path = "crates/containerproxy" }
-containerproxy-test = { path = "crates/containerproxy-test" }
-containerproxy-docker = { path = "crates/containerproxy-docker" }
-containerproxy-kubernetes = { path = "crates/containerproxy-kubernetes" }
-containerproxy-sqlite = { path = "crates/containerproxy-sqlite" }
+containerproxy = { path = "crates/containerproxy", version = "0.1.0" }
+containerproxy-test = { path = "crates/containerproxy-test", version = "0.1.0" }
+containerproxy-docker = { path = "crates/containerproxy-docker", version = "0.1.0" }
+containerproxy-kubernetes = { path = "crates/containerproxy-kubernetes", version = "0.1.0" }
+containerproxy-sqlite = { path = "crates/containerproxy-sqlite", version = "0.1.0" }
 bytes = "1"
 futures-util = "0.3"
 http = "1"
