@@ -1,2 +1,6 @@
 /target
 **/*.rs.bk
+
+# The CI workflow is kept out of the repository until the token that pushes
+# it carries the workflow scope (gh auth refresh -h github.com -s workflow).
+.github/
