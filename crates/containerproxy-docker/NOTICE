@@ -1,0 +1,12 @@
+containerproxy-rs
+Copyright 2026 trueseat (https://github.com/trueseat) and contributors
+
+Licensed under the Apache License, Version 2.0. See the LICENSE file.
+
+This project is an independent implementation of the ideas of ContainerProxy
+(https://github.com/openanalytics/containerproxy), which is Copyright
+OpenAnalytics and licensed under the Apache License, Version 2.0. No code of
+that project is included at this stage.
+
+"ContainerProxy" is a product name of OpenAnalytics. This project is not
+affiliated with, endorsed by, or a product of OpenAnalytics.
